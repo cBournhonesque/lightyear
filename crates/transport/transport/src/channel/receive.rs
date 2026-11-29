@@ -31,6 +31,14 @@ pub enum ChannelReceiveError {
     #[error("fragmented message size {size} exceeds configured limit {limit}")]
     FragmentedMessageTooLarge { size: usize, limit: usize },
     #[error(
+        "fragmented message size {size} would take the bytes reserved by unfinished fragmented messages ({unfinished}) over the configured limit {limit}"
+    )]
+    UnfinishedFragmentedMessagesTooLarge {
+        size: usize,
+        unfinished: usize,
+        limit: usize,
+    },
+    #[error(
         "fragment compression changed while reassembling message: expected {expected}, got {actual}"
     )]
     FragmentCompressionMismatch {
@@ -144,6 +152,11 @@ impl ChannelReceive {
 
     pub(crate) fn set_max_fragmented_message_size(&mut self, max_size: usize) {
         self.fragments.set_max_fragmented_message_size(max_size);
+    }
+
+    pub(crate) fn set_max_unfinished_fragmented_bytes(&mut self, max_bytes: usize) {
+        self.fragments
+            .set_max_unfinished_fragmented_bytes(max_bytes);
     }
 
     pub(crate) fn update(&mut self, now: Duration) {
