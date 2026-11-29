@@ -80,7 +80,9 @@ mod bytes;
 pub mod client;
 mod crypto;
 pub(crate) mod error;
+#[cfg(any(feature = "client", feature = "server"))]
 mod packet;
+#[cfg(any(feature = "client", feature = "server"))]
 mod replay;
 #[cfg(feature = "server")]
 mod server;
