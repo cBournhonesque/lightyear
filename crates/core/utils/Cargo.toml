@@ -10,22 +10,32 @@ repository = "https://github.com/cBournhonesque/lightyear"
 
 [features]
 default = []
-std = ["bevy_ecs/std", "bevy_platform/std", "bevy_reflect/std"]
-metrics = ["dep:metrics", "std"]
+# The utilities built on Bevy (collections, ECS helpers, registries, reflection of the buffers).
+# Without it the crate holds only the free list, the sequence buffer and the wrapping ids.
+bevy = [
+  "dep:bevy_ecs",
+  "dep:bevy_platform",
+  "dep:bevy_reflect",
+  "dep:bevy_utils",
+  "dep:hashbrown",
+  "dep:seahash",
+]
+std = ["bevy_ecs?/std", "bevy_platform?/std", "bevy_reflect?/std"]
+metrics = ["dep:metrics", "std", "bevy"]
 
 [dependencies]
 # utils
 metrics = { workspace = true, optional = true }
-hashbrown.workspace = true
+hashbrown = { workspace = true, optional = true }
 pastey.workspace = true
-seahash.workspace = true
+seahash = { workspace = true, optional = true }
 tracing.workspace = true
 
 # bevy
-bevy_ecs.workspace = true
-bevy_platform.workspace = true
-bevy_reflect.workspace = true
-bevy_utils.workspace = true
+bevy_ecs = { workspace = true, optional = true }
+bevy_platform = { workspace = true, optional = true }
+bevy_reflect = { workspace = true, optional = true }
+bevy_utils = { workspace = true, optional = true }
 
 [dev-dependencies]
 bevy_app.workspace = true

@@ -16,8 +16,17 @@ default = [
   "server",
 ]
 std = ["no_std_io2/std", "chacha20poly1305/std", "lightyear_transport?/std"]
+# Without `client` and `server`, the crate holds connect tokens and their keys alone, which a
+# backend needs to issue tokens, and depends on no Bevy crate.
 client = [
+  "dep:lightyear_connection",
+  "dep:lightyear_core",
+  "dep:lightyear_link",
+  "dep:bevy_app",
+  "dep:bevy_ecs",
+  "dep:bytes",
   "lightyear_connection/client",
+  "lightyear_serde/bevy",
   "lightyear_transport",
   "aeronet_io",
   "bevy_ecs/std",
@@ -25,7 +34,14 @@ client = [
   "bevy_time",
 ]
 server = [
+  "dep:lightyear_connection",
+  "dep:lightyear_core",
+  "dep:lightyear_link",
+  "dep:bevy_app",
+  "dep:bevy_ecs",
+  "dep:bytes",
   "lightyear_connection/server",
+  "lightyear_serde/bevy",
   "lightyear_transport",
   "aeronet_io",
   "rand",
@@ -36,16 +52,18 @@ trace = []
 
 [dependencies]
 # local crates
-lightyear_connection.workspace = true
-lightyear_core.workspace = true
-lightyear_link.workspace = true
+lightyear_connection = { workspace = true, optional = true }
+lightyear_core = { workspace = true, optional = true }
+lightyear_link = { workspace = true, optional = true }
 lightyear_transport = { workspace = true, optional = true }
-lightyear_serde.workspace = true
-lightyear_utils.workspace = true
+# Declared here rather than inherited, without their `bevy` feature: connect tokens need only
+# their byte readers and writers and the free list.
+lightyear_serde = { path = "../../transport/serde", version = "0.31.0", default-features = false }
+lightyear_utils = { path = "../../core/utils", version = "0.31.0", default-features = false }
 
 # bevy
-bevy_app.workspace = true
-bevy_ecs.workspace = true
+bevy_app = { workspace = true, optional = true }
+bevy_ecs = { workspace = true, optional = true }
 bevy_reflect = { workspace = true, optional = true }
 bevy_time = { workspace = true, optional = true }
 
@@ -54,7 +72,7 @@ no_std_io2.workspace = true
 
 # utils
 aeronet_io = { workspace = true, optional = true }
-bytes.workspace = true
+bytes = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 rand = { workspace = true, optional = true }

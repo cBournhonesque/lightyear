@@ -100,13 +100,17 @@ lightyear_prediction = { path = "crates/replication/prediction", version = "0.31
 lightyear_link = { path = "crates/io/link", version = "0.31.0", default-features = false }
 lightyear_raw_connection = { path = "crates/connection/raw_connection", version = "0.31.0", default-features = false }
 lightyear_replication = { path = "crates/replication/replication", version = "0.31.0", default-features = false }
-lightyear_serde = { path = "crates/transport/serde", version = "0.31.0", default-features = false }
+lightyear_serde = { path = "crates/transport/serde", version = "0.31.0", default-features = false, features = [
+  "bevy",
+] }
 lightyear_steam = { path = "crates/connection/steam", version = "0.31.0", default-features = false }
 lightyear_sync = { path = "crates/core/sync", version = "0.31.0", default-features = false }
 lightyear_tools = { path = "crates/tools/tools", version = "0.31.0", default-features = false }
 lightyear_udp = { path = "crates/io/udp", version = "0.31.0", default-features = false }
 lightyear_ui = { path = "crates/tools/ui", version = "0.31.0", default-features = false }
-lightyear_utils = { path = "crates/core/utils", version = "0.31.0", default-features = false }
+lightyear_utils = { path = "crates/core/utils", version = "0.31.0", default-features = false, features = [
+  "bevy",
+] }
 lightyear_tests = { path = "crates/tests", version = "0.31.0", default-features = false }
 lightyear_web = { path = "crates/platform/web", version = "0.31.0", default-features = false }
 lightyear_webtransport = { path = "crates/io/webtransport", version = "0.31.0", default-features = false }

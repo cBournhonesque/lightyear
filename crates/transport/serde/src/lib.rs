@@ -18,18 +18,22 @@ extern crate std;
 use crate::reader::{ReadInteger, ReadVarInt, Reader};
 use crate::varint::varint_len;
 use alloc::vec::Vec;
+#[cfg(feature = "bevy")]
 use bevy_platform::collections::HashMap;
 use bytes::Bytes;
+#[cfg(feature = "bevy")]
 use core::hash::{BuildHasher, Hash};
 use no_std_io2::io;
 use smallvec::{Array, SmallVec};
 
 /// Utilities for mapping entities during serialization and deserialization.
+#[cfg(feature = "bevy")]
 pub mod entity_map;
 mod postcard_utils;
 /// Provides the [`Reader`] struct and traits for deserializing data from a byte stream.
 pub mod reader;
 /// Defines traits and structures for registering serializable types.
+#[cfg(feature = "bevy")]
 pub mod registry;
 /// Utilities for variable-length integer encoding and decoding.
 pub mod varint;
@@ -39,6 +43,7 @@ pub mod writer;
 /// Commonly used items from the `lightyear_serde` crate.
 pub mod prelude {
     pub use crate::SerializationError;
+    #[cfg(feature = "bevy")]
     pub use crate::entity_map::{
         ReceiveEntityMap, ReceiveMapView, RemoteEntityMap, SendEntityMap, SendMapView,
     };
@@ -259,6 +264,7 @@ where
     }
 }
 
+#[cfg(feature = "bevy")]
 impl<K: ToBytes + Eq + Hash, V: ToBytes, S: Default + BuildHasher> ToBytes for HashMap<K, V, S> {
     fn bytes_len(&self) -> usize {
         varint_len(self.len() as u64)
@@ -299,6 +305,7 @@ mod tests {
     use super::*;
     use crate::writer::Writer;
     use alloc::vec;
+    #[cfg(feature = "bevy")]
     use bevy_ecs::entity::Entity;
 
     #[test]
@@ -354,6 +361,7 @@ mod tests {
         assert_eq!(SmallVec::<[u8; 4]>::from_bytes(&mut reader).unwrap(), small);
     }
 
+    #[cfg(feature = "bevy")]
     #[test]
     fn test_serialize_map() {
         let mut a = HashMap::default();
@@ -367,6 +375,7 @@ mod tests {
         assert_eq!(a, read);
     }
 
+    #[cfg(feature = "bevy")]
     #[test]
     fn test_serialize_entity() {
         let a = Entity::from_raw_u32(0).unwrap();
