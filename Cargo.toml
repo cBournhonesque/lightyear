@@ -175,7 +175,7 @@ crossbeam-channel = { version = "0.5.15", features = [] }
 
 # metrics
 metrics = "0.24"
-metrics-util = "0.20"
+metrics-util = "0.21"
 
 # transport
 aeronet_webtransport = { version = "0.22.0-rc.1" }
