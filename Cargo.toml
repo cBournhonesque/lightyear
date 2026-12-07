@@ -192,7 +192,7 @@ async-compat = "0.2"
 
 # dev deps
 mock_instant = "0.6"
-approx = "0.5.1"
+approx = "0.7.0"
 dhat = "0.3.3"
 stats_alloc = "0.1.10"
 
