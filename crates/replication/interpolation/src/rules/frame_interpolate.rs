@@ -12,7 +12,7 @@ use bevy_ecs::world::unsafe_world_cell::UnsafeWorldCell;
 use bevy_utils::prelude::DebugName;
 use lightyear_core::ecs_utils::{
     table_component_slice, table_component_slice_if_table, table_for_archetype,
-    write_component_with_change_detection,
+    write_component_if_changed,
 };
 use lightyear_core::prelude::FrameInterpolationHistory;
 use lightyear_replication::deferred_entity::DeferredEntityCommands;
@@ -238,6 +238,10 @@ pub(crate) fn update_frame_history_archetype_erased<C: SyncComponent>(
 /// Frame interpolation temporarily writes visual values during `PostUpdate`.
 /// Before the next fixed loop starts, this restores the authoritative fixed
 /// value so simulation systems do not read interpolated visuals.
+///
+/// A component already holding that value (one that did not move) is left
+/// untouched, so its change tick does not make it look changed to the fixed
+/// loop's `Changed<C>` filters.
 pub(crate) fn restore_frame_history_archetype_erased<C: SyncComponent>(
     world: UnsafeWorldCell,
     archetype: &Archetype,
@@ -266,9 +270,7 @@ pub(crate) fn restore_frame_history_archetype_erased<C: SyncComponent>(
         };
         // SAFETY: this erased system declares write access to C, and the only
         // other live reference here is to FrameInterpolationHistory<C>.
-        if !unsafe {
-            write_component_with_change_detection::<C>(world, entity.id(), current_value.clone())
-        } {
+        if !unsafe { write_component_if_changed::<C>(world, entity.id(), current_value.clone()) } {
             continue;
         }
         trace!(
@@ -285,7 +287,9 @@ pub(crate) fn restore_frame_history_archetype_erased<C: SyncComponent>(
 
 /// Applies the selected interpolation rule to live `C` for one archetype.
 ///
-/// Apply ownership guarantees that `C` is present on this archetype.
+/// Apply ownership guarantees that `C` is present on this archetype. An
+/// interpolated value equal to the current one is not written, so a component
+/// that did not move keeps its change tick.
 pub(crate) fn apply_frame_interpolation_archetype_erased<C: SyncComponent>(
     world: UnsafeWorldCell,
     archetype: &Archetype,
@@ -361,8 +365,7 @@ pub(crate) fn apply_frame_interpolation_archetype_erased<C: SyncComponent>(
         // SAFETY: apply ownership guarantees that this archetype contains C,
         // the erased system declares write access to C, and the only other live
         // reference here is to FrameInterpolationHistory<C>.
-        let written =
-            unsafe { write_component_with_change_detection::<C>(world, entity.id(), interpolated) };
+        let written = unsafe { write_component_if_changed::<C>(world, entity.id(), interpolated) };
         debug_assert!(
             written,
             "frame interpolation apply ownership requires every live component"

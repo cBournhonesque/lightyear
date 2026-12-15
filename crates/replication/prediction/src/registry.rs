@@ -272,10 +272,13 @@ impl PredictionRegistry {
         if self.prediction_map.contains_key(&kind) {
             return;
         }
-        let rollback = self
+        let mut rollback = self
             .local_rollback_map
             .shift_remove(&kind)
             .expect("rollback metadata should be registered before prediction metadata");
+        // `C` can be compared here (unlike a rolled-back resource), so the rollback restore can
+        // leave a value that is already right untouched.
+        rollback.prepare_rollback = crate::rollback::prepare_rollback_component_if_changed::<C>;
         self.prediction_map
             .insert(kind, PredictionMetadata::new::<C>(rollback));
     }
