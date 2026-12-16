@@ -516,6 +516,82 @@ mod unit_tests {
         );
     }
 
+    /// A bundle member whose interpolated value equals its live value is not
+    /// written, so it keeps its change ticks: Avian wakes a sleeping body whose
+    /// `Position` or `Rotation` changed (lightyear#1828). A member that moves is
+    /// still written.
+    #[test]
+    fn frame_bundle_interpolation_leaves_members_at_rest_unmarked() {
+        let mut app = App::new();
+        app.insert_resource(Time::<Fixed>::from_duration(Duration::from_secs(1)));
+        app.world_mut()
+            .resource_mut::<Time<Fixed>>()
+            .accumulate_overstep(Duration::from_millis(500));
+        app.add_plugins(FrameInterpolationPlugin);
+        app.interpolate_bundle_with::<(FrameA, FrameB)>(InterpolationFns::no_history(
+            |start: (FrameA, FrameB), end: (FrameA, FrameB), t| {
+                (
+                    FrameA(start.0.0 + (end.0.0 - start.0.0) * t),
+                    FrameB(start.1.0 + (end.1.0 - start.1.0) * t),
+                )
+            },
+        ));
+        app.finish();
+
+        let entity = app
+            .world_mut()
+            .spawn((
+                FrameInterpolate,
+                FrameA(10.0),
+                FrameB(20.0),
+                FrameInterpolationHistory::<FrameA> {
+                    previous_value: Some(FrameA(0.0)),
+                    current_value: Some(FrameA(10.0)),
+                },
+                FrameInterpolationHistory::<FrameB> {
+                    previous_value: Some(FrameB(20.0)),
+                    current_value: Some(FrameB(20.0)),
+                },
+            ))
+            .id();
+        app.world_mut().clear_trackers();
+        let changed_a = app
+            .world()
+            .entity(entity)
+            .get_change_ticks::<FrameA>()
+            .unwrap()
+            .changed;
+        let changed_b = app
+            .world()
+            .entity(entity)
+            .get_change_ticks::<FrameB>()
+            .unwrap()
+            .changed;
+
+        app.world_mut().run_schedule(PostUpdate);
+
+        assert_eq!(app.world().get::<FrameA>(entity), Some(&FrameA(5.0)));
+        assert_eq!(app.world().get::<FrameB>(entity), Some(&FrameB(20.0)));
+        assert_ne!(
+            app.world()
+                .entity(entity)
+                .get_change_ticks::<FrameA>()
+                .unwrap()
+                .changed,
+            changed_a,
+            "the moving member is written"
+        );
+        assert_eq!(
+            app.world()
+                .entity(entity)
+                .get_change_ticks::<FrameB>()
+                .unwrap()
+                .changed,
+            changed_b,
+            "the member at rest is not marked changed"
+        );
+    }
+
     /// Checks that a bundle can own histories while a component rule applies the live member.
     #[test]
     fn frame_bundle_maintains_history_while_component_rule_applies_to_live_member() {
@@ -816,6 +892,23 @@ mod unit_tests {
         app.world_mut().run_schedule(PostUpdate);
         *app.world_mut()
             .resource_mut::<ObservedFrameInterpolationChanges>() = Default::default();
+        // Move both components on, so the next run writes new values: a value
+        // equal to the live one is not written.
+        let entity = app
+            .world_mut()
+            .query_filtered::<Entity, With<FrameInterpolate>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut()
+            .entity_mut(entity)
+            .get_mut::<FrameInterpolationHistory<FrameA>>()
+            .unwrap()
+            .current_value = Some(FrameA(2.0));
+        app.world_mut()
+            .entity_mut(entity)
+            .get_mut::<FrameInterpolationHistory<SparseFrame>>()
+            .unwrap()
+            .current_value = Some(SparseFrame(2.0));
 
         app.world_mut().run_schedule(PostUpdate);
 

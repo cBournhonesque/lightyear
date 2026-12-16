@@ -21,7 +21,9 @@ use bevy_ecs::archetype::Archetype;
 use bevy_ecs::query::ArchetypeFilter;
 use bevy_ecs::world::unsafe_world_cell::UnsafeWorldCell;
 use bevy_utils::prelude::DebugName;
-use lightyear_core::ecs_utils::{table_for_archetype, write_component_with_change_detection};
+use lightyear_core::ecs_utils::{
+    table_for_archetype, write_component_if_changed, write_component_with_change_detection,
+};
 use lightyear_core::history_buffer::HistoryState;
 use lightyear_core::prelude::{ConfirmedHistory, FrameInterpolationHistory, Tick};
 use tracing::trace;
@@ -412,12 +414,15 @@ macro_rules! impl_interpolation_bundle {
                     };
 
                     let ($output0, $($output,)+) = interpolated;
+                    // A member whose interpolated value equals its live value
+                    // is not written, so a bundle at rest keeps its change
+                    // ticks.
                     // SAFETY: apply ownership guarantees that this archetype
                     // contains every bundle member, the erased system declares
                     // write access to them, and no references to their live
                     // values are held while these writes occur.
                     let written = unsafe {
-                        write_component_with_change_detection::<$C0>(
+                        write_component_if_changed::<$C0>(
                             world,
                             entity.id(),
                             $output0,
@@ -430,7 +435,7 @@ macro_rules! impl_interpolation_bundle {
                     $(
                         // SAFETY: same as for the first bundle member above.
                         let written = unsafe {
-                            write_component_with_change_detection::<$C>(
+                            write_component_if_changed::<$C>(
                                 world,
                                 entity.id(),
                                 $output,
