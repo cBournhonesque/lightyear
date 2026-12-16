@@ -24,8 +24,11 @@ pub struct RawClient;
 impl RawConnectionPlugin {
     /// For RawClients, Linked implies Connected
     fn on_linked(
-        trigger: On<Add<Linked>>,
-        query: Query<(&LocalAddr, Option<&LocalId>, Option<&RemoteId>), With<RawClient>>,
+        trigger: On<Add<(Linked, LocalAddr)>>,
+        query: Query<
+            (&LocalAddr, Option<&LocalId>, Option<&RemoteId>),
+            (With<RawClient>, With<Linked>),
+        >,
         mut commands: Commands,
     ) {
         if let Ok((local_addr, local_id, remote_id)) = query.get(trigger.entity) {
@@ -101,5 +104,30 @@ mod tests {
         assert!(entity.contains::<Connected>());
         assert_eq!(entity.get::<LocalId>(), Some(&local_id));
         assert_eq!(entity.get::<RemoteId>(), Some(&remote_id));
+    }
+
+    #[test]
+    fn raw_client_connects_when_local_addr_is_added_after_linked() {
+        let mut app = App::new();
+        app.add_plugins(RawConnectionPlugin);
+        let local_addr = "127.0.0.1:10001".parse().unwrap();
+        let entity = app.world_mut().spawn(RawClient).id();
+
+        app.world_mut().entity_mut(entity).insert(Linked);
+        app.world_mut().flush();
+        assert!(!app.world().entity(entity).contains::<Connected>());
+
+        app.world_mut()
+            .entity_mut(entity)
+            .insert(LocalAddr(local_addr));
+        app.world_mut().flush();
+
+        let entity = app.world().entity(entity);
+        assert!(entity.contains::<Connected>());
+        assert_eq!(
+            entity.get::<LocalId>(),
+            Some(&LocalId(PeerId::Raw(local_addr)))
+        );
+        assert_eq!(entity.get::<RemoteId>(), Some(&RemoteId(PeerId::Server)));
     }
 }
