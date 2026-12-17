@@ -45,8 +45,8 @@ impl RawConnectionPlugin {
     /// connection-oriented IO layer can carry several links from one `PeerAddr`, so it names
     /// each peer itself.
     fn on_link_of_linked(
-        trigger: On<Add<Linked>>,
-        link_of: Query<(&LinkOf, &PeerAddr, Option<&RemoteId>)>,
+        trigger: On<Add<(Linked, PeerAddr)>>,
+        link_of: Query<(&LinkOf, &PeerAddr, Option<&RemoteId>), With<Linked>>,
         server: Query<(), With<RawServer>>,
         mut commands: Commands,
     ) {
@@ -190,5 +190,25 @@ mod tests {
             addressed_link.get::<RemoteId>(),
             Some(&RemoteId(PeerId::Raw(addr)))
         );
+    }
+
+    #[test]
+    fn raw_server_link_connects_when_peer_addr_is_added_after_linked() {
+        let mut app = App::new();
+        app.add_plugins(RawConnectionPlugin);
+        let server = app.world_mut().spawn(RawServer).id();
+        let addr = "127.0.0.1:5000".parse().unwrap();
+        let link = app.world_mut().spawn(LinkOf { endpoint: server }).id();
+
+        app.world_mut().entity_mut(link).insert(Linked);
+        app.world_mut().flush();
+        assert!(!app.world().entity(link).contains::<Connected>());
+
+        app.world_mut().entity_mut(link).insert(PeerAddr(addr));
+        app.world_mut().flush();
+
+        let link = app.world().entity(link);
+        assert!(link.contains::<Connected>());
+        assert_eq!(link.get::<RemoteId>(), Some(&RemoteId(PeerId::Raw(addr))));
     }
 }

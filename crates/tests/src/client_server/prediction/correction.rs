@@ -1,6 +1,6 @@
 use super::trigger_state_rollback;
 use crate::protocol::{
-    CompCorrectionBundleA, CompCorrectionBundleB, CompMixedCorrectionBundleA,
+    CompCorr, CompCorrectionBundleA, CompCorrectionBundleB, CompMixedCorrectionBundleA,
     CompMixedCorrectionBundleB, CompPredictionOnly,
 };
 use crate::stepper::{ClientServerStepper, StepperConfig};
@@ -8,7 +8,7 @@ use avian2d::math::RVector;
 use avian2d::prelude::{AngularVelocity, LinearVelocity, Position, Rotation};
 use bevy::prelude::*;
 use core::time::Duration;
-use lightyear::frame_interpolation::FrameInterpolationHistory;
+use lightyear::frame_interpolation::{FrameInterpolate, FrameInterpolationHistory};
 use lightyear_core::prelude::Tick;
 use lightyear_prediction::correction::PreviousVisual;
 use lightyear_prediction::predicted_history::PredictionHistory;
@@ -365,5 +365,117 @@ fn post_rollback_correction_smooths_velocities() {
         world
             .get::<PreviousVisual<AngularVelocity>>(entity)
             .is_none()
+    );
+}
+
+/// The tick at which `entity`'s `CompCorr` was last marked changed.
+fn comp_corr_changed(
+    stepper: &mut ClientServerStepper,
+    entity: Entity,
+) -> bevy::ecs::change_detection::Tick {
+    stepper
+        .client_app()
+        .world()
+        .entity(entity)
+        .get_change_ticks::<CompCorr>()
+        .expect("the entity keeps its component")
+        .changed
+}
+
+/// The rollback restore must not mark a component changed when the value at the
+/// rollback tick is the value it already has. Avian wakes a sleeping body whose
+/// `Position` or `Rotation` changed, so a body at rest would be woken by every
+/// rollback (#1828). A component whose value differs is still written.
+#[test]
+fn rollback_restore_leaves_an_unchanged_value_unmarked() {
+    let mut stepper = ClientServerStepper::from_config(StepperConfig::single());
+    let current_tick = stepper.client_tick(0);
+    let rollback_tick = current_tick - 1;
+    let world = stepper.client_app().world_mut();
+    let at_rest = world
+        .spawn((
+            Predicted,
+            CompCorr(4.0),
+            history(rollback_tick, CompCorr(4.0)),
+        ))
+        .id();
+    let moved = world
+        .spawn((
+            Predicted,
+            CompCorr(5.0),
+            history(rollback_tick, CompCorr(4.0)),
+        ))
+        .id();
+    let at_rest_spawned = comp_corr_changed(&mut stepper, at_rest);
+    let moved_spawned = comp_corr_changed(&mut stepper, moved);
+
+    trigger_state_rollback(&mut stepper, rollback_tick);
+    stepper.client_app().world_mut().run_schedule(PreUpdate);
+
+    assert_eq!(
+        comp_corr_changed(&mut stepper, at_rest),
+        at_rest_spawned,
+        "restoring the value a component already has must not mark it changed"
+    );
+    assert_ne!(
+        comp_corr_changed(&mut stepper, moved),
+        moved_spawned,
+        "restoring a different value marks the component changed"
+    );
+    assert_eq!(
+        stepper.client_app().world().get::<CompCorr>(moved),
+        Some(&CompCorr(4.0))
+    );
+}
+
+/// Frame interpolation writes each interpolated component twice a frame: it
+/// restores the simulated value before the fixed loop and writes the
+/// interpolated value in `PostUpdate`. Neither may mark a component changed
+/// when it does not move, or Avian wakes every sleeping body that frame
+/// interpolation touches (#1828). A component that moves is still written.
+#[test]
+fn frame_interpolation_leaves_a_component_at_rest_unmarked() {
+    let mut stepper = ClientServerStepper::from_config(StepperConfig::single());
+    let world = stepper.client_app().world_mut();
+    let at_rest = world
+        .spawn((
+            Predicted,
+            FrameInterpolate,
+            CompCorr(4.0),
+            FrameInterpolationHistory::<CompCorr> {
+                previous_value: Some(CompCorr(4.0)),
+                current_value: Some(CompCorr(4.0)),
+            },
+        ))
+        .id();
+    let moving = world
+        .spawn((
+            Predicted,
+            FrameInterpolate,
+            CompCorr(4.0),
+            FrameInterpolationHistory::<CompCorr> {
+                previous_value: Some(CompCorr(0.0)),
+                current_value: Some(CompCorr(8.0)),
+            },
+        ))
+        .id();
+    let at_rest_spawned = comp_corr_changed(&mut stepper, at_rest);
+    let moving_spawned = comp_corr_changed(&mut stepper, moving);
+
+    stepper.frame_step(2);
+
+    assert_eq!(
+        stepper.client_app().world().get::<CompCorr>(at_rest),
+        Some(&CompCorr(4.0))
+    );
+    assert_eq!(
+        comp_corr_changed(&mut stepper, at_rest),
+        at_rest_spawned,
+        "frame interpolation must not mark a component at rest changed"
+    );
+    assert_ne!(
+        comp_corr_changed(&mut stepper, moving),
+        moving_spawned,
+        "frame interpolation still writes a component that moves"
     );
 }

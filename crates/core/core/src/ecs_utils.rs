@@ -2,6 +2,7 @@
 
 use bevy_ecs::{
     archetype::Archetype,
+    change_detection::DetectChangesMut,
     component::{Component, ComponentId, Mutable, StorageType},
     storage::Table,
     world::unsafe_world_cell::UnsafeWorldCell,
@@ -70,5 +71,37 @@ pub unsafe fn write_component_with_change_detection<C: Component<Mutability = Mu
         return false;
     };
     *component = value;
+    true
+}
+
+/// Like [`write_component_with_change_detection`], but leaves the component
+/// and its change tick untouched when `value` equals the current value, as
+/// Bevy's [`DetectChangesMut::set_if_neq`] does.
+///
+/// Use it where a system rewrites a component with a value that is often the
+/// same as the current one (restoring a saved value, writing an interpolated
+/// value of a component that did not move): an equal value then does not make
+/// the component look changed to `Changed<C>` filters.
+///
+/// Returns `false` when the entity no longer exists or does not contain `C`,
+/// and `true` otherwise, whether or not the value was written.
+///
+/// # Safety
+///
+/// The caller must have exclusive access to `C` and must not hold any other
+/// reference to this entity's `C`.
+pub unsafe fn write_component_if_changed<C: Component<Mutability = Mutable> + PartialEq>(
+    world: UnsafeWorldCell,
+    entity: bevy_ecs::entity::Entity,
+    value: C,
+) -> bool {
+    let Ok(entity) = world.get_entity(entity) else {
+        return false;
+    };
+    // SAFETY: upheld by the caller.
+    let Some(mut component) = (unsafe { entity.get_mut::<C>() }) else {
+        return false;
+    };
+    component.set_if_neq(value);
     true
 }
