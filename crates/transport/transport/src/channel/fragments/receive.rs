@@ -23,12 +23,24 @@ use tracing::trace;
 /// so it has to be bounded before allocating.
 pub(crate) const DEFAULT_MAX_FRAGMENTED_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 
+/// Default maximum number of bytes, per channel, reserved by fragmented messages that are not
+/// complete yet.
+///
+/// Each unfinished message reserves its whole reassembly buffer when its first fragment arrives,
+/// and on reliable channels an unfinished message is kept until it completes, so the total has to
+/// be bounded as well as the size of each message.
+pub(crate) const DEFAULT_MAX_UNFINISHED_FRAGMENTED_BYTES: usize =
+    4 * DEFAULT_MAX_FRAGMENTED_MESSAGE_SIZE;
+
 /// `FragmentReceiver` is used to reconstruct fragmented messages
 #[derive(Debug)]
 pub struct FragmentReceiver {
     fragment_messages: HashMap<MessageId, FragmentConstructor>,
     fragment_size: usize,
     max_fragmented_message_size: usize,
+    /// Bytes reserved by the reassembly buffers of `fragment_messages`.
+    unfinished_bytes: usize,
+    max_unfinished_bytes: usize,
 }
 
 impl FragmentReceiver {
@@ -37,11 +49,17 @@ impl FragmentReceiver {
             fragment_messages: HashMap::default(),
             fragment_size: FRAGMENT_SIZE,
             max_fragmented_message_size: DEFAULT_MAX_FRAGMENTED_MESSAGE_SIZE,
+            unfinished_bytes: 0,
+            max_unfinished_bytes: DEFAULT_MAX_UNFINISHED_FRAGMENTED_BYTES,
         }
     }
 
     pub(crate) fn set_max_fragmented_message_size(&mut self, max_size: usize) {
         self.max_fragmented_message_size = max_size;
+    }
+
+    pub(crate) fn set_max_unfinished_fragmented_bytes(&mut self, max_bytes: usize) {
+        self.max_unfinished_bytes = max_bytes;
     }
 
     pub(crate) fn set_fragment_size(&mut self, fragment_size: usize) {
@@ -54,10 +72,16 @@ impl FragmentReceiver {
     ///
     /// If we don't keep track of the last received time, we will never clean up the messages.
     pub fn cleanup(&mut self, cleanup_time: Duration) {
+        let unfinished_bytes = &mut self.unfinished_bytes;
         self.fragment_messages.retain(|_, c| {
-            c.last_received
+            let keep = c
+                .last_received
                 .map(|t| t > cleanup_time)
-                .unwrap_or_else(|| true)
+                .unwrap_or_else(|| true);
+            if !keep {
+                *unfinished_bytes -= c.reserved_bytes();
+            }
+            keep
         })
     }
 
@@ -100,8 +124,20 @@ impl FragmentReceiver {
                     limit: self.max_fragmented_message_size,
                 });
             }
+            if self
+                .unfinished_bytes
+                .checked_add(size)
+                .is_none_or(|total| total > self.max_unfinished_bytes)
+            {
+                return Err(ChannelReceiveError::UnfinishedFragmentedMessagesTooLarge {
+                    size,
+                    unfinished: self.unfinished_bytes,
+                    limit: self.max_unfinished_bytes,
+                });
+            }
             let constructor =
                 FragmentConstructor::new(remote_sent_tick, num_fragments, self.fragment_size)?;
+            self.unfinished_bytes += size;
             self.fragment_messages.insert(message_id, constructor);
         }
         let fragment_message = self
@@ -129,7 +165,9 @@ impl FragmentReceiver {
             let fragment_compression = fragment_message
                 .compression
                 .ok_or(ChannelReceiveError::MissingFragmentCompression)?;
-            self.fragment_messages.remove(&message_id);
+            if let Some(finished) = self.fragment_messages.remove(&message_id) {
+                self.unfinished_bytes -= finished.reserved_bytes();
+            }
             let (tick, payload) = payload;
             return decompress_fragment_payload(fragment_compression, payload, compression)
                 .map(|payload| Some((tick, payload)));
@@ -169,6 +207,12 @@ impl FragmentConstructor {
             compression: None,
             last_received: None,
         })
+    }
+
+    /// The bytes this message's reassembly buffer was allocated with.
+    fn reserved_bytes(&self) -> usize {
+        // Can't overflow: the product was checked when the constructor was created.
+        self.num_fragments * self.fragment_size
     }
 
     pub fn set_compression(&mut self, compression: FragmentCompression) -> Result<()> {
@@ -415,6 +459,99 @@ mod tests {
             Err(ChannelReceiveError::FragmentedMessageTooLarge { size, limit })
                 if size == 2 * FRAGMENT_SIZE && limit == FRAGMENT_SIZE
         ));
+    }
+
+    /// The first fragment of a two-fragment message, which reserves two fragments of room.
+    fn first_fragment(message_id: u16) -> FragmentData {
+        FragmentSender::new()
+            .build_fragments(
+                MessageId(message_id),
+                Bytes::from(vec![1u8; FRAGMENT_SIZE + 1]),
+            )
+            .swap_remove(0)
+    }
+
+    #[test]
+    fn unfinished_fragmented_messages_are_capped_per_receiver() {
+        let mut receiver = FragmentReceiver::new();
+        // Room for two unfinished two-fragment messages.
+        receiver.set_max_unfinished_fragmented_bytes(4 * FRAGMENT_SIZE);
+        for message_id in 0..2 {
+            let result = receiver.receive_fragment(
+                first_fragment(message_id),
+                Tick(0),
+                None,
+                CompressionConfig::DISABLED,
+            );
+            assert!(matches!(result, Ok(None)));
+        }
+
+        let result = receiver.receive_fragment(
+            first_fragment(2),
+            Tick(0),
+            None,
+            CompressionConfig::DISABLED,
+        );
+
+        assert!(matches!(
+            result,
+            Err(ChannelReceiveError::UnfinishedFragmentedMessagesTooLarge { size, unfinished, limit })
+                if size == 2 * FRAGMENT_SIZE
+                    && unfinished == 4 * FRAGMENT_SIZE
+                    && limit == 4 * FRAGMENT_SIZE
+        ));
+        assert_eq!(receiver.fragment_messages.len(), 2);
+        assert_eq!(receiver.unfinished_bytes, 4 * FRAGMENT_SIZE);
+    }
+
+    #[test]
+    fn a_completed_message_releases_its_room() -> Result<()> {
+        let mut receiver = FragmentReceiver::new();
+        receiver.set_max_unfinished_fragmented_bytes(2 * FRAGMENT_SIZE);
+        let fragments = FragmentSender::new()
+            .build_fragments(MessageId(0), Bytes::from(vec![1u8; FRAGMENT_SIZE + 1]));
+        let mut result = None;
+        for fragment in fragments {
+            result =
+                receiver.receive_fragment(fragment, Tick(0), None, CompressionConfig::DISABLED)?;
+        }
+        assert!(result.is_some());
+        assert_eq!(receiver.unfinished_bytes, 0);
+
+        // The room is free for the next message.
+        let next = receiver.receive_fragment(
+            first_fragment(1),
+            Tick(0),
+            None,
+            CompressionConfig::DISABLED,
+        )?;
+        assert!(next.is_none());
+        assert_eq!(receiver.unfinished_bytes, 2 * FRAGMENT_SIZE);
+        Ok(())
+    }
+
+    #[test]
+    fn a_discarded_message_releases_its_room() -> Result<()> {
+        let mut receiver = FragmentReceiver::new();
+        receiver.set_max_unfinished_fragmented_bytes(2 * FRAGMENT_SIZE);
+        receiver.receive_fragment(
+            first_fragment(0),
+            Tick(0),
+            Some(Duration::from_secs(1)),
+            CompressionConfig::DISABLED,
+        )?;
+        receiver.cleanup(Duration::from_secs(2));
+        assert!(receiver.fragment_messages.is_empty());
+        assert_eq!(receiver.unfinished_bytes, 0);
+
+        let next = receiver.receive_fragment(
+            first_fragment(1),
+            Tick(0),
+            Some(Duration::from_secs(3)),
+            CompressionConfig::DISABLED,
+        )?;
+        assert!(next.is_none());
+        Ok(())
     }
 
     #[cfg(feature = "compression_lz4")]
