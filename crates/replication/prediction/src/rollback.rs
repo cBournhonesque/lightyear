@@ -935,6 +935,67 @@ pub(crate) unsafe fn prepare_rollback_component<C: Component<Mutability = Mutabl
     is_state_rollback: bool,
     deferred: &mut DeferredEntityCommands,
 ) {
+    // SAFETY: upheld by the caller.
+    unsafe {
+        prepare_rollback_component_with::<C>(
+            world,
+            archetype,
+            component,
+            current_tick,
+            rollback_tick,
+            is_state_rollback,
+            deferred,
+            lightyear_core::ecs_utils::write_component_with_change_detection::<C>,
+        );
+    }
+}
+
+/// [`prepare_rollback_component`] for components that can be compared: a live value already
+/// equal to the value at the rollback tick is left untouched, so its change tick does not make
+/// it look changed to the replay (Avian, for example, wakes a sleeping body whose `Position`
+/// changed).
+///
+/// # Safety
+///
+/// As for [`prepare_rollback_component`].
+pub(crate) unsafe fn prepare_rollback_component_if_changed<
+    C: Component<Mutability = Mutable> + Clone + PartialEq,
+>(
+    world: UnsafeWorldCell,
+    archetype: &Archetype,
+    component: &CachedPredictionComponent,
+    current_tick: Tick,
+    rollback_tick: Tick,
+    is_state_rollback: bool,
+    deferred: &mut DeferredEntityCommands,
+) {
+    // SAFETY: upheld by the caller.
+    unsafe {
+        prepare_rollback_component_with::<C>(
+            world,
+            archetype,
+            component,
+            current_tick,
+            rollback_tick,
+            is_state_rollback,
+            deferred,
+            lightyear_core::ecs_utils::write_component_if_changed::<C>,
+        );
+    }
+}
+
+/// Shared body of the two functions above; `write` replaces the live value.
+#[allow(clippy::too_many_arguments)]
+unsafe fn prepare_rollback_component_with<C: Component<Mutability = Mutable> + Clone>(
+    world: UnsafeWorldCell,
+    archetype: &Archetype,
+    component: &CachedPredictionComponent,
+    current_tick: Tick,
+    rollback_tick: Tick,
+    is_state_rollback: bool,
+    deferred: &mut DeferredEntityCommands,
+    write: unsafe fn(UnsafeWorldCell, Entity, C) -> bool,
+) {
     let kind = DebugName::type_name::<C>();
     let prediction_history_storage = component
         .prediction_history_storage
@@ -1134,9 +1195,7 @@ pub(crate) unsafe fn prepare_rollback_component<C: Component<Mutability = Mutabl
                         // SAFETY: the prepare system declares unique access to C, and no reference
                         // to this entity's live C is retained here.
                         unsafe {
-                            lightyear_core::ecs_utils::write_component_with_change_detection::<C>(
-                                world, entity_id, correct,
-                            );
+                            write(world, entity_id, correct);
                         }
                     }
                 };
@@ -1465,6 +1524,51 @@ mod tests {
                 .get_state(rollback_tick),
             Some(&HistoryState::Updated(TestComponent(1.0)))
         );
+    }
+
+    /// A component registered for prediction is restored only when its value at
+    /// the rollback tick differs from the live one: rewriting an equal value
+    /// would still mark it changed (Avian wakes a sleeping body whose
+    /// `Position` changed, #1828).
+    #[test]
+    fn test_rollback_restore_skips_an_equal_value() {
+        let rollback_tick = Tick(10);
+        let mut world = World::new();
+        world.init_resource::<LocalTimeline>();
+        register_test_rollback(&mut world);
+        world
+            .resource_mut::<PredictionRegistry>()
+            .register::<TestComponent>();
+
+        world.insert_resource(PredictionManager::default());
+        world.insert_resource(Rollback::FromState);
+        world
+            .resource::<PredictionManager>()
+            .set_rollback_tick(rollback_tick);
+
+        let history = || {
+            let mut history = PredictionHistory::<TestComponent>::default();
+            history.add_predicted(rollback_tick, Some(TestComponent(1.0)));
+            history
+        };
+        let at_rest = world.spawn((Predicted, TestComponent(1.0), history())).id();
+        let moved = world.spawn((Predicted, TestComponent(2.0), history())).id();
+        world.increment_change_tick();
+        let changed = |world: &World, entity: Entity| {
+            world
+                .entity(entity)
+                .get_change_ticks::<TestComponent>()
+                .unwrap()
+                .changed
+        };
+        let at_rest_before = changed(&world, at_rest);
+        let moved_before = changed(&world, moved);
+
+        world.run_system_once(prepare_rollback).unwrap();
+
+        assert_eq!(changed(&world, at_rest), at_rest_before);
+        assert_ne!(changed(&world, moved), moved_before);
+        assert_eq!(world.get::<TestComponent>(moved), Some(&TestComponent(1.0)));
     }
 
     /// When the rollback tick predates the entity's confirmed history, the
