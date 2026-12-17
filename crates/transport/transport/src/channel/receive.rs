@@ -31,6 +31,14 @@ pub enum ChannelReceiveError {
     #[error("fragmented message size {size} exceeds configured limit {limit}")]
     FragmentedMessageTooLarge { size: usize, limit: usize },
     #[error(
+        "message of {size} bytes would take the bytes held by an ordered channel ({held}) over the configured limit {limit}"
+    )]
+    OrderedMessagesTooLarge {
+        size: usize,
+        held: usize,
+        limit: usize,
+    },
+    #[error(
         "fragment compression changed while reassembling message: expected {expected}, got {actual}"
     )]
     FragmentCompressionMismatch {
@@ -51,6 +59,10 @@ pub enum ChannelReceiveError {
     InvalidFinalFragmentSize { actual: usize, max: usize },
 }
 const DISCARD_AFTER: Duration = Duration::from_millis(3000);
+
+/// Default maximum number of bytes an ordered reliable channel holds in completed messages that
+/// can't be delivered yet, because an earlier message is still missing.
+pub(crate) const DEFAULT_MAX_HELD_ORDERED_BYTES: usize = 64 * 1024 * 1024;
 
 type ReceivedMessage = (Tick, Bytes);
 
@@ -89,6 +101,10 @@ enum RecvState {
         pending: MessageId,
         /// Exact completed-message lookup; order is anchored by `pending`, not the map.
         ready: HashMap<MessageId, ReceivedMessage>,
+        /// Bytes of the messages in `ready`.
+        held_bytes: usize,
+        /// The most bytes `ready` may hold in messages other than `pending`.
+        max_held_bytes: usize,
     },
     ReliableSequenced {
         ready: Option<(Tick, Bytes, MessageId)>,
@@ -118,6 +134,8 @@ impl ChannelReceive {
             ChannelMode::OrderedReliable(_) => RecvState::ReliableOrdered {
                 pending: MessageId::default(),
                 ready: HashMap::default(),
+                held_bytes: 0,
+                max_held_bytes: DEFAULT_MAX_HELD_ORDERED_BYTES,
             },
             ChannelMode::SequencedReliable(_) => RecvState::ReliableSequenced {
                 ready: None,
@@ -146,6 +164,12 @@ impl ChannelReceive {
         self.fragments.set_max_fragmented_message_size(max_size);
     }
 
+    pub(crate) fn set_max_held_ordered_bytes(&mut self, max_bytes: usize) {
+        if let RecvState::ReliableOrdered { max_held_bytes, .. } = &mut self.state {
+            *max_held_bytes = max_bytes;
+        }
+    }
+
     pub(crate) fn update(&mut self, now: Duration) {
         self.current_time = now;
         if self.state.expires_fragments() {
@@ -170,7 +194,7 @@ impl ChannelReceive {
             )?,
         };
         if let Some((tick, bytes)) = completed {
-            self.state.push_completed(message_id, tick, bytes);
+            self.state.push_completed(message_id, tick, bytes)?;
         }
         Ok(())
     }
@@ -215,7 +239,7 @@ impl RecvState {
                 let message_id = message_id.ok_or(ChannelReceiveError::MissingMessageId)?;
                 Ok(message_id - *pending >= 0 && !received.contains(&message_id))
             }
-            Self::ReliableOrdered { pending, ready } => {
+            Self::ReliableOrdered { pending, ready, .. } => {
                 let message_id = message_id.ok_or(ChannelReceiveError::MissingMessageId)?;
                 Ok(message_id - *pending >= 0 && !ready.contains_key(&message_id))
             }
@@ -246,7 +270,12 @@ impl RecvState {
         }
     }
 
-    fn push_completed(&mut self, message_id: Option<MessageId>, tick: Tick, bytes: Bytes) {
+    fn push_completed(
+        &mut self,
+        message_id: Option<MessageId>,
+        tick: Tick,
+        bytes: Bytes,
+    ) -> Result<()> {
         match self {
             Self::UnreliableUnordered { ready } => ready.push_back((tick, bytes)),
             Self::UnreliableSequenced {
@@ -263,7 +292,7 @@ impl RecvState {
                 if *newest_completed == Some(message_id)
                     || newest_seen.is_some_and(|newest| message_id < newest)
                 {
-                    return;
+                    return Ok(());
                 }
                 *newest_completed = Some(message_id);
                 *ready = Some((tick, bytes, message_id));
@@ -275,13 +304,30 @@ impl RecvState {
                 received.insert(message_id);
                 ready.push_back((message_id, tick, bytes));
             }
-            Self::ReliableOrdered { ready, .. } => {
-                ready.insert(
-                    message_id.expect("reliable messages have ids"),
-                    (tick, bytes),
-                );
+            Self::ReliableOrdered {
+                pending,
+                ready,
+                held_bytes,
+                max_held_bytes,
+            } => {
+                let message_id = message_id.expect("reliable messages have ids");
+                // The next message to deliver is always accepted: it is what frees the others.
+                if message_id != *pending
+                    && held_bytes
+                        .checked_add(bytes.len())
+                        .is_none_or(|total| total > *max_held_bytes)
+                {
+                    return Err(ChannelReceiveError::OrderedMessagesTooLarge {
+                        size: bytes.len(),
+                        held: *held_bytes,
+                        limit: *max_held_bytes,
+                    });
+                }
+                *held_bytes += bytes.len();
+                ready.insert(message_id, (tick, bytes));
             }
         }
+        Ok(())
     }
 
     fn read_message(&mut self) -> Option<(Tick, Bytes, Option<MessageId>)> {
@@ -307,8 +353,14 @@ impl RecvState {
                 }
                 Some((tick, bytes, Some(message_id)))
             }
-            Self::ReliableOrdered { pending, ready } => {
+            Self::ReliableOrdered {
+                pending,
+                ready,
+                held_bytes,
+                ..
+            } => {
                 let (tick, bytes) = ready.remove(pending)?;
+                *held_bytes -= bytes.len();
                 let message_id = *pending;
                 *pending += 1;
                 Some((tick, bytes, Some(message_id)))
@@ -369,6 +421,40 @@ mod tests {
         channel.buffer_recv(message(Some(0), 0, b"zero")).unwrap();
         assert_eq!(channel.read_message().unwrap().2, Some(MessageId(0)));
         assert_eq!(channel.read_message().unwrap().2, Some(MessageId(1)));
+    }
+
+    #[test]
+    fn ordered_reliable_caps_the_bytes_it_holds_ahead() {
+        let mut channel = channel(ChannelMode::OrderedReliable(ReliableSettings::default()));
+        channel.set_max_held_ordered_bytes(6);
+        // Message 0 is missing: 1 and 2 are held, 3 bytes each.
+        channel.buffer_recv(message(Some(1), 1, b"one")).unwrap();
+        channel.buffer_recv(message(Some(2), 2, b"two")).unwrap();
+
+        let result = channel.buffer_recv(message(Some(3), 3, b"six"));
+
+        assert!(matches!(
+            result,
+            Err(ChannelReceiveError::OrderedMessagesTooLarge {
+                size: 3,
+                held: 6,
+                limit: 6
+            })
+        ));
+        assert_eq!(channel.read_message(), None);
+        // The missing message is always accepted, and delivering frees the room.
+        channel.buffer_recv(message(Some(0), 0, b"zero")).unwrap();
+        for id in 0..3 {
+            assert_eq!(channel.read_message().unwrap().2, Some(MessageId(id)));
+        }
+        channel.buffer_recv(message(Some(4), 4, b"four")).unwrap();
+        channel.buffer_recv(message(Some(3), 3, b"six")).unwrap();
+        assert_eq!(channel.read_message().unwrap().2, Some(MessageId(3)));
+        assert_eq!(channel.read_message().unwrap().2, Some(MessageId(4)));
+        let RecvState::ReliableOrdered { held_bytes, .. } = channel.state else {
+            unreachable!()
+        };
+        assert_eq!(held_bytes, 0);
     }
 
     #[test]

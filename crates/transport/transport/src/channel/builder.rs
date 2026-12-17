@@ -1,6 +1,7 @@
 //! This module contains the [`Channel`] trait
 use crate::channel::fragments::DEFAULT_MAX_FRAGMENTED_MESSAGE_SIZE;
 use crate::channel::receive::ChannelReceive;
+use crate::channel::receive::DEFAULT_MAX_HELD_ORDERED_BYTES;
 use crate::channel::registry::{ChannelId, ChannelKind};
 use crate::channel::send::ChannelSend;
 use crate::packet::compression::{CompressionConfig, CompressionScratch};
@@ -217,6 +218,7 @@ pub struct Transport {
     fragment_size: usize,
     /// Maximum size of a message reassembled from received fragments.
     max_fragmented_message_size: usize,
+    max_held_ordered_bytes: usize,
     pub compression: CompressionConfig,
 
     // TODO: do a HashMap<MessageId, PacketId> instead?
@@ -251,6 +253,7 @@ impl Transport {
             compression_scratch: CompressionScratch::default(),
             fragment_size: FRAGMENT_SIZE,
             max_fragmented_message_size: DEFAULT_MAX_FRAGMENTED_MESSAGE_SIZE,
+            max_held_ordered_bytes: DEFAULT_MAX_HELD_ORDERED_BYTES,
             compression: CompressionConfig::default(),
             packet_message_acks: Default::default(),
             send_channel,
@@ -287,6 +290,29 @@ impl Transport {
         self.receivers
             .values_mut()
             .for_each(|channel| channel.set_max_fragmented_message_size(max_size));
+    }
+
+    /// Sets the maximum number of bytes an ordered reliable channel holds in received messages
+    /// it can't deliver yet, because an earlier message is still missing.
+    ///
+    /// A completed message that would take the total over this limit is rejected, unless it is
+    /// the next message to deliver. A peer only gets there by sending far ahead of what it lets
+    /// arrive: since the rejected message's packet is still acknowledged, the channel can't
+    /// deliver past it, so treat the error as fatal for the link. Defaults to 64 MiB.
+    pub fn with_max_held_ordered_bytes(mut self, max_bytes: usize) -> Self {
+        self.set_max_held_ordered_bytes(max_bytes);
+        self
+    }
+
+    /// Sets the maximum number of bytes an ordered reliable channel holds in received messages
+    /// it can't deliver yet.
+    ///
+    /// See [`Self::with_max_held_ordered_bytes`].
+    pub fn set_max_held_ordered_bytes(&mut self, max_bytes: usize) {
+        self.max_held_ordered_bytes = max_bytes;
+        self.receivers
+            .values_mut()
+            .for_each(|channel| channel.set_max_held_ordered_bytes(max_bytes));
     }
 
     /// Sets the policy used to classify unacknowledged packets as lost.
@@ -461,6 +487,7 @@ impl Transport {
         let mut channel = ChannelReceive::new(ChannelKind::of::<C>(), &settings);
         channel.set_fragment_size(self.fragment_size);
         channel.set_max_fragmented_message_size(self.max_fragmented_message_size);
+        channel.set_max_held_ordered_bytes(self.max_held_ordered_bytes);
         self.receivers.insert(channel_id, channel);
     }
 
@@ -553,6 +580,7 @@ impl Transport {
             let mut channel = ChannelReceive::new(r.channel_kind(), settings);
             channel.set_fragment_size(self.fragment_size);
             channel.set_max_fragmented_message_size(self.max_fragmented_message_size);
+            channel.set_max_held_ordered_bytes(self.max_held_ordered_bytes);
             *r = channel;
         });
         self.senders.iter_mut().for_each(|(channel_kind, s)| {
