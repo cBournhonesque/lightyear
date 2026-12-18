@@ -219,6 +219,9 @@ test:
     cargo test -p lightyear_link --all-features
     cargo test -p lightyear_messages --all-features
     cargo test -p lightyear_netcode --all-features
+    # Without `client` and `server`, the netcode crate (connect tokens) must not depend on Bevy.
+    cargo test -p lightyear_netcode --no-default-features --features std
+    ! cargo tree -p lightyear_netcode --no-default-features --features std -e normal --prefix none | grep -E '^bevy'
     cargo test -p lightyear_prediction --all-features
     cargo test -p lightyear_replication --all-features
     cargo test -p lightyear_serde --all-features

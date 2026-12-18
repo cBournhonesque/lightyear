@@ -23,7 +23,7 @@ metrics = ["dep:metrics", "lightyear_utils/metrics", "std"]
 test_utils = []
 
 [dependencies]
-lightyear_utils.workspace = true
+lightyear_utils = { workspace = true, features = ["bevy"] }
 lightyear_core = { workspace = true }
 lightyear_connection = { workspace = true }
 lightyear_replication = { workspace = true, features = [
