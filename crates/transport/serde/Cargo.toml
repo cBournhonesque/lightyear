@@ -9,7 +9,7 @@ description = "IO primitives for the lightyear networking library"
 repository = "https://github.com/cBournhonesque/lightyear"
 
 [features]
-default = ["std"]
+default = ["std", "bevy"]
 std = ["bytes/std", "no_std_io2/std"]
 # Serialization of Bevy types (entities and their maps, maps, the message registry). Without it
 # the crate holds the byte-level readers and writers, varints and the `ToBytes` trait.

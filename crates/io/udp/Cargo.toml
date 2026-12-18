@@ -23,7 +23,7 @@ lobby = ["p2p", "dep:lightyear_p2p", "dep:lightyear_connection"]
 [dependencies]
 lightyear_core.workspace = true
 lightyear_link.workspace = true
-lightyear_utils.workspace = true
+lightyear_utils = { workspace = true, features = ["bevy"] }
 lightyear_p2p = { workspace = true, optional = true, features = ["std"] }
 lightyear_connection = { workspace = true, optional = true, features = [
   "client",

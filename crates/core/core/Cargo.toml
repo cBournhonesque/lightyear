@@ -15,8 +15,8 @@ test_utils = ["dep:mock_instant"]
 not_mock = []
 
 [dependencies]
-lightyear_utils.workspace = true
-lightyear_serde.workspace = true
+lightyear_utils = { workspace = true, features = ["bevy"] }
+lightyear_serde = { workspace = true, features = ["bevy"] }
 
 # utils
 bytes.workspace = true

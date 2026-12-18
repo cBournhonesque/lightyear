@@ -56,10 +56,10 @@ lightyear_connection = { workspace = true, optional = true }
 lightyear_core = { workspace = true, optional = true }
 lightyear_link = { workspace = true, optional = true }
 lightyear_transport = { workspace = true, optional = true }
-# Declared here rather than inherited, without their `bevy` feature: connect tokens need only
-# their byte readers and writers and the free list.
-lightyear_serde = { path = "../../transport/serde", version = "0.31.0", default-features = false }
-lightyear_utils = { path = "../../core/utils", version = "0.31.0", default-features = false }
+# Without their `bevy` feature: connect tokens need only their byte readers and writers and the
+# free list.
+lightyear_serde.workspace = true
+lightyear_utils.workspace = true
 
 # bevy
 bevy_app = { workspace = true, optional = true }

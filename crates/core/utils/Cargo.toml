@@ -9,7 +9,7 @@ description = "Utils shared by lightyear crates"
 repository = "https://github.com/cBournhonesque/lightyear"
 
 [features]
-default = []
+default = ["bevy"]
 # The utilities built on Bevy (collections, ECS helpers, registries, reflection of the buffers).
 # Without it the crate holds only the free list, the sequence buffer and the wrapping ids.
 bevy = [

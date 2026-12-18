@@ -19,8 +19,8 @@ replicon = ["dep:bevy_replicon"]
 
 [dependencies]
 lightyear_link = { workspace = true, optional = true }
-lightyear_utils.workspace = true
-lightyear_serde.workspace = true
+lightyear_utils = { workspace = true, features = ["bevy"] }
+lightyear_serde = { workspace = true, features = ["bevy"] }
 lightyear_core.workspace = true
 lightyear_transport.workspace = true
 lightyear_connection.workspace = true
