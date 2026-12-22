@@ -24,7 +24,7 @@ impl ReplayProtection {
     }
 
     pub fn is_already_received(&self, sequence: u64) -> bool {
-        if sequence + self.received_packet.len() as u64 <= self.most_recent_sequence {
+        if sequence.saturating_add(self.received_packet.len() as u64) <= self.most_recent_sequence {
             return true;
         }
 
@@ -69,5 +69,16 @@ mod tests {
             replay_protection.most_recent_sequence,
             (REPLAY_PROTECTION_BUFFER_SIZE * 2 - 1) as u64
         );
+    }
+
+    #[test]
+    fn sequence_near_u64_max_does_not_overflow() {
+        let mut replay_protection = ReplayProtection::new();
+
+        assert!(!replay_protection.is_already_received(u64::MAX - 1));
+
+        replay_protection.advance_sequence(u64::MAX - 1);
+        assert!(replay_protection.is_already_received(u64::MAX - 1));
+        assert!(!replay_protection.is_already_received(u64::MAX));
     }
 }
