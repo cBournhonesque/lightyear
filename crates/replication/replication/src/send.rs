@@ -475,9 +475,6 @@ mod interpolation {
         }
     }
 
-    /// Also removes [`FrameInterpolate`], which visual correction adds to a predicted entity after
-    /// a rollback. Frame interpolation would otherwise keep overwriting the interpolated value with
-    /// the last predicted one. A client that switches an entity to interpolated itself does the same.
     pub(crate) fn write_interpolated(
         ctx: &mut WriteCtx,
         rule_fns: &RuleFns<InterpolatedSend>,
@@ -486,6 +483,8 @@ mod interpolation {
     ) -> bevy_ecs::error::Result<()> {
         let _ = rule_fns.deserialize(ctx, message)?;
         entity.insert(Interpolated);
+        // The entity may have been predicted before. Remove frame interpolation, as it would
+        // otherwise override the interpolated value with the last predicted one.
         entity.remove::<FrameInterpolate>();
         Ok(())
     }
