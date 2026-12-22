@@ -317,8 +317,9 @@ impl Transport {
     /// are not complete yet may reserve.
     ///
     /// The first fragment of a message reserves its whole reassembly buffer (its declared size,
-    /// rounded up to whole fragments), which is released when the message completes or, on
-    /// unreliable channels, is discarded. A first fragment that would take the total over this
+    /// rounded up to whole fragments), which is released when the message completes or is
+    /// discarded (on unreliable channels once it stops receiving fragments, on sequenced channels
+    /// once a newer message arrives). A first fragment that would take the total over this
     /// limit is rejected. Since the rejected fragment's packet is still acknowledged, a reliable
     /// channel never receives that message, so treat the error as fatal for the link. Defaults
     /// to 64 MiB.

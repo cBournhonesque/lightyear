@@ -27,7 +27,7 @@ pub(crate) const DEFAULT_MAX_FRAGMENTED_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 /// complete yet.
 ///
 /// Each unfinished message reserves its whole reassembly buffer when its first fragment arrives,
-/// and on reliable channels an unfinished message is kept until it completes, so the total has to
+/// and most reliable channels keep an unfinished message until it completes, so the total has to
 /// be bounded as well as the size of each message.
 pub(crate) const DEFAULT_MAX_UNFINISHED_FRAGMENTED_BYTES: usize = 64 * 1024 * 1024;
 
@@ -66,6 +66,11 @@ impl FragmentReceiver {
         self.fragment_size = fragment_size;
     }
 
+    #[cfg(test)]
+    pub(crate) fn unfinished_bytes(&self) -> usize {
+        self.unfinished_bytes
+    }
+
     /// Discard all messages for which the latest fragment was received before the cleanup time
     /// (i.e. we probably lost some fragments and we will never complete the message)
     ///
@@ -77,6 +82,21 @@ impl FragmentReceiver {
                 .last_received
                 .map(|t| t > cleanup_time)
                 .unwrap_or_else(|| true);
+            if !keep {
+                *unfinished_bytes -= c.reserved_bytes();
+            }
+            keep
+        })
+    }
+
+    /// Discard the unfinished messages older than `newest`.
+    ///
+    /// Sequenced channels ignore the remaining fragments of those messages, so they can never
+    /// complete.
+    pub(crate) fn discard_older_than(&mut self, newest: MessageId) {
+        let unfinished_bytes = &mut self.unfinished_bytes;
+        self.fragment_messages.retain(|message_id, c| {
+            let keep = *message_id >= newest;
             if !keep {
                 *unfinished_bytes -= c.reserved_bytes();
             }

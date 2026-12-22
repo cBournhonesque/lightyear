@@ -196,6 +196,9 @@ impl ChannelReceive {
         if !self.state.prepare_receive(message_id)? {
             return Ok(());
         }
+        if let Some(newest) = self.state.newest_seen() {
+            self.fragments.discard_older_than(newest);
+        }
 
         let completed = match message.data {
             MessageData::Single(single) => Some((message.remote_sent_tick, single.bytes)),
@@ -224,6 +227,17 @@ impl RecvState {
             self,
             Self::UnreliableUnordered { .. } | Self::UnreliableSequenced { .. }
         )
+    }
+
+    /// The newest message ID seen by a sequenced channel, which ignores all older messages.
+    fn newest_seen(&self) -> Option<MessageId> {
+        match self {
+            Self::UnreliableSequenced { newest_seen, .. }
+            | Self::ReliableSequenced { newest_seen, .. } => *newest_seen,
+            Self::UnreliableUnordered { .. }
+            | Self::ReliableUnordered { .. }
+            | Self::ReliableOrdered { .. } => None,
+        }
     }
 
     fn prepare_receive(&mut self, message_id: Option<MessageId>) -> Result<bool> {
@@ -386,8 +400,11 @@ impl RecvState {
 mod tests {
     use super::*;
     use crate::channel::builder::ReliableSettings;
+    use crate::channel::fragments::FragmentSender;
     use crate::packet::compression::CompressionConfig;
-    use crate::packet::message::SingleData;
+    use crate::packet::message::{FragmentData, SingleData};
+    use crate::packet::packet::FRAGMENT_SIZE;
+    use alloc::vec;
 
     struct TestChannel;
 
@@ -585,6 +602,54 @@ mod tests {
         assert_eq!(received.1, Bytes::from_static(b"one"));
         assert_eq!(received.2, Some(MessageId(1)));
         assert_eq!(channel.read_message(), None);
+    }
+
+    #[test]
+    fn sequenced_channels_release_the_room_of_messages_overtaken_by_a_newer_one() {
+        fn receive_fragment(channel: &mut ChannelReceive, fragment: FragmentData) {
+            channel
+                .buffer_recv(ReceiveMessage {
+                    data: fragment.into(),
+                    remote_sent_tick: Tick(0),
+                    compression: CompressionConfig::DISABLED,
+                })
+                .unwrap();
+        }
+
+        for mode in [
+            ChannelMode::SequencedUnreliable,
+            ChannelMode::SequencedReliable(ReliableSettings::default()),
+        ] {
+            let mut channel = channel(mode);
+            // Room for a single unfinished two-fragment message.
+            channel.set_max_unfinished_fragmented_bytes(2 * FRAGMENT_SIZE);
+            let mut late_fragment = None;
+            // The IDs wrap around after the second message.
+            for id in [u16::MAX - 1, u16::MAX, 0, 1] {
+                let [first, last] = FragmentSender::new()
+                    .build_fragments(MessageId(id), Bytes::from(vec![1; FRAGMENT_SIZE + 1]))
+                    .try_into()
+                    .unwrap();
+                receive_fragment(&mut channel, first);
+                // The previous message's last fragment arrives too late, and is ignored.
+                if let Some(late_fragment) = late_fragment.replace(last) {
+                    receive_fragment(&mut channel, late_fragment);
+                }
+                assert_eq!(channel.read_message(), None);
+            }
+
+            receive_fragment(&mut channel, late_fragment.unwrap());
+            assert_eq!(channel.read_message().unwrap().2, Some(MessageId(1)));
+
+            // A message that isn't fragmented overtakes an unfinished one too.
+            let first = FragmentSender::new()
+                .build_fragments(MessageId(2), Bytes::from(vec![1; FRAGMENT_SIZE + 1]))
+                .swap_remove(0);
+            receive_fragment(&mut channel, first);
+            assert_eq!(channel.fragments.unfinished_bytes(), 2 * FRAGMENT_SIZE);
+            channel.buffer_recv(message(Some(3), 0, b"three")).unwrap();
+            assert_eq!(channel.fragments.unfinished_bytes(), 0);
+        }
     }
 
     #[test]
