@@ -29,8 +29,7 @@ pub(crate) const DEFAULT_MAX_FRAGMENTED_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 /// Each unfinished message reserves its whole reassembly buffer when its first fragment arrives,
 /// and on reliable channels an unfinished message is kept until it completes, so the total has to
 /// be bounded as well as the size of each message.
-pub(crate) const DEFAULT_MAX_UNFINISHED_FRAGMENTED_BYTES: usize =
-    4 * DEFAULT_MAX_FRAGMENTED_MESSAGE_SIZE;
+pub(crate) const DEFAULT_MAX_UNFINISHED_FRAGMENTED_BYTES: usize = 64 * 1024 * 1024;
 
 /// `FragmentReceiver` is used to reconstruct fragmented messages
 #[derive(Debug)]

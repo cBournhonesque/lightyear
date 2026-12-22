@@ -22,7 +22,9 @@ mod server;
 
 pub mod prelude {
     pub use crate::channel::Channel;
-    pub use crate::channel::builder::{ChannelMode, ChannelSettings, ReliableSettings, Transport};
+    pub use crate::channel::builder::{
+        ChannelMode, ChannelSettings, MessageLimitsConflict, ReliableSettings, Transport,
+    };
     pub use crate::channel::receive::ChannelReceive;
     pub use crate::channel::registry::AppChannelExt;
     pub use crate::channel::registry::ChannelRegistry;
