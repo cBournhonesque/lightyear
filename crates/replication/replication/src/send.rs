@@ -406,6 +406,7 @@ mod interpolation {
     use bevy_replicon::prelude::RuleFns;
     use bevy_replicon::shared::replication::deferred_entity::DeferredEntity;
     use bevy_replicon::shared::replication::registry::ctx::{RemoveCtx, WriteCtx};
+    use lightyear_core::frame_interpolation::FrameInterpolate;
     use lightyear_core::interpolation::Interpolated;
 
     /// Sender-side marker that materializes as [`Interpolated`] on the receiver.
@@ -474,6 +475,9 @@ mod interpolation {
         }
     }
 
+    /// Also removes [`FrameInterpolate`], which visual correction adds to a predicted entity after
+    /// a rollback. Frame interpolation would otherwise keep overwriting the interpolated value with
+    /// the last predicted one. A client that switches an entity to interpolated itself does the same.
     pub(crate) fn write_interpolated(
         ctx: &mut WriteCtx,
         rule_fns: &RuleFns<InterpolatedSend>,
@@ -482,6 +486,7 @@ mod interpolation {
     ) -> bevy_ecs::error::Result<()> {
         let _ = rule_fns.deserialize(ctx, message)?;
         entity.insert(Interpolated);
+        entity.remove::<FrameInterpolate>();
         Ok(())
     }
 
