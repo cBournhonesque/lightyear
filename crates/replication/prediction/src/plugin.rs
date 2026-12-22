@@ -6,7 +6,7 @@ use crate::manager::{LastConfirmedInput, PredictionManager};
 use crate::predicted_history::{
     PredictionHistory, add_history_diff_receiver, add_prediction_history,
     apply_component_removal_predicted, backfill_confirmed_history_on_predicted,
-    clear_history_after_client_disconnect, handle_local_timeline_shift_history_diff_receiver,
+    clear_history_on_client_connect, handle_local_timeline_shift_history_diff_receiver,
     handle_local_timeline_shift_prediction_history, prune_confirmed_history,
     prune_history_diff_receiver, snap_to_confirmed_during_rollback, update_prediction_history,
 };
@@ -144,18 +144,7 @@ pub fn add_non_networked_rollback_systems<C: Component<Mutability = Mutable> + C
     // server tick space. Shifting them can move authoritative state into the
     // future and make rollback prefer it over later server updates.
     app.add_observer(handle_local_timeline_shift_prediction_history::<C>);
-
-    app.add_systems(
-        PreUpdate,
-        // Do not add to one of the sets of `PredictionSystems`. Those system
-        // sets do not run when the connection ends which is when this system
-        // needs to run.
-        clear_history_after_client_disconnect::<C>
-            // Clear the old session's histories before a new connection starts
-            // accessing them.
-            .before(ReplicationSystems::Receive)
-            .before(RollbackSystems::Check),
-    );
+    app.add_observer(clear_history_on_client_connect::<C>);
 
     app.add_systems(
         FixedPostUpdate,
@@ -207,23 +196,12 @@ pub(crate) fn add_prediction_systems<C: SyncComponent>(app: &mut App) {
 
     app.add_observer(apply_component_removal_predicted::<C>);
     app.add_observer(handle_local_timeline_shift_prediction_history::<C>);
+    app.add_observer(clear_history_on_client_connect::<C>);
     app.add_observer(add_prediction_history::<C>);
     app.add_observer(backfill_confirmed_history_on_predicted::<C>);
     app.world_mut()
         .resource_mut::<PredictionRegistry>()
         .set_snap_to_confirmed::<C>();
-
-    app.add_systems(
-        PreUpdate,
-        // Do not add to one of the sets of `PredictionSystems`. Those system
-        // sets do not run when the connection ends which is when this system
-        // needs to run.
-        clear_history_after_client_disconnect::<C>
-            // Clear the old session's histories before a new connection starts
-            // accessing them.
-            .before(ReplicationSystems::Receive)
-            .before(RollbackSystems::Check),
-    );
 
     app.add_systems(
         FixedPostUpdate,

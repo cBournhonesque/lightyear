@@ -21,7 +21,9 @@ use bevy_replicon::shared::replication::storage::ReplicationStorage;
 use bevy_utils::prelude::DebugName;
 use core::fmt::{self, Debug, Display};
 use core::ops::{Deref, DerefMut};
-use lightyear_connection::network_topology::{NetworkTopology, NetworkingMetadata};
+use lightyear_connection::client::{Client, Connected};
+use lightyear_connection::host::HostClient;
+use lightyear_connection::p2p::P2P;
 use lightyear_core::history_buffer::{HistoryBuffer, HistoryState};
 use lightyear_core::prelude::{ConfirmedHistory, LocalTimeline};
 use lightyear_core::tick::Tick;
@@ -198,27 +200,24 @@ pub(crate) fn handle_local_timeline_shift_prediction_history<C: Component>(
     }
 }
 
-/// Clears a component's prediction and confirmed histories from all entities
-/// after a conventional client's connection ends.
-pub(crate) fn clear_history_after_client_disconnect<C: Component>(
-    metadata: Option<Res<NetworkingMetadata>>,
-    mut client: Local<Option<Entity>>,
+/// Clear a component's prediction and confirmed histories from all entities when a conventional
+/// client connects, so that a rollback cannot restore a value from a previous connection.
+///
+/// Replicated entities are despawned on disconnect along with their histories. This handles the
+/// entities that outlive the connection, such as resources and entities that are not replicated.
+///
+/// The histories are cleared when the next connection starts instead of when the last one ends.
+/// If the client is despawned while it is [`Connected`], history is still recorded until the
+/// topology is refreshed in `PostUpdate`, which is after `Remove<Connected>` is triggered.
+pub(crate) fn clear_history_on_client_connect<C: Component>(
+    trigger: On<Add<Connected>>,
+    clients: Query<(), (With<Client>, Without<HostClient>, Without<P2P>)>,
     mut prediction_histories: Query<&mut PredictionHistory<C>>,
     mut confirmed_histories: Query<&mut ConfirmedHistory<C>>,
 ) {
-    let Some(metadata) = metadata.filter(|metadata| metadata.is_changed()) else {
-        return;
-    };
-    let current = match metadata.mode {
-        NetworkTopology::Client(entity) => Some(entity),
-        _ => None,
-    };
-    let previous = core::mem::replace(&mut *client, current);
-    let just_disconnected = previous.is_some() && previous != current;
-    if !just_disconnected {
+    if !clients.contains(trigger.entity) {
         return;
     }
-
     for mut history in &mut prediction_histories {
         history.clear();
     }
@@ -228,10 +227,8 @@ pub(crate) fn clear_history_after_client_disconnect<C: Component>(
     trace!(
         target: "lightyear_debug::prediction",
         kind = "prediction_history_cleared",
-        schedule = "PreUpdate",
-        sample_point = "PreUpdate",
         component = ?DebugName::type_name::<C>(),
-        "cleared prediction history after the client connection ended"
+        "cleared prediction history because a client connected"
     );
 }
 
@@ -686,10 +683,13 @@ pub(crate) unsafe fn snap_to_confirmed_component<C: SyncComponent>(
 mod tests {
     use super::*;
     use crate::manager::{RollbackPolicy, StateRollbackMetadata};
+    use alloc::vec::Vec;
     use bevy_app::{App, Update};
     use bevy_ecs::entity_disabling::Disabled;
     use bevy_ecs::system::RunSystemOnce;
     use bevy_replicon::shared::replication::diff::diff_index::DiffIndex;
+    use lightyear_connection::network_topology::NetworkingMetadata;
+    use lightyear_core::id::{PeerId, RemoteId};
     use lightyear_core::prelude::FrameInterpolationHistory;
     use lightyear_sync::prelude::LocalTimelineSync;
     use lightyear_sync::timeline::input::InputDelayConfig;
@@ -805,31 +805,21 @@ mod tests {
     #[derive(Resource, Clone, Debug, PartialEq)]
     struct TestResource(u32);
 
-    // Verifies that component and resource histories are cleared when a client
-    // disconnects.
+    /// Histories on entities that outlive a connection are cleared when a client connects again.
+    /// Host-clients and P2P links do not start a new prediction session, so they clear nothing.
     #[test]
-    fn histories_clear_after_the_client_connection_ends() {
+    fn histories_clear_when_a_client_connects() {
         let mut app = App::new();
         app.init_resource::<NetworkingMetadata>();
-        app.add_systems(
-            Update,
-            (
-                clear_history_after_client_disconnect::<TestValue>,
-                clear_history_after_client_disconnect::<TestResource>,
-            ),
-        );
-        let client = app.world_mut().spawn_empty().id();
-        app.world_mut().resource_mut::<NetworkingMetadata>().mode = NetworkTopology::Client(client);
-        app.update();
+        app.add_observer(clear_history_on_client_connect::<TestValue>);
+        app.add_observer(clear_history_on_client_connect::<TestResource>);
 
-        // Create component with prediction and confirmed histories.
         let mut prediction = PredictionHistory::<TestValue>::default();
         prediction.add_predicted(Tick(5), Some(TestValue(5.0)));
         let mut confirmed = ConfirmedHistory::<TestValue>::default();
         confirmed.insert_present(Tick(5), TestValue(5.0));
         let entity = app.world_mut().spawn((prediction, confirmed)).id();
 
-        // Create resource with a prediction history.
         app.insert_resource(TestResource(0));
         let resource_id = app.world().component_id::<TestResource>().unwrap();
         let resource_entity = app.world().resource_entities().get(resource_id).unwrap();
@@ -839,45 +829,32 @@ mod tests {
             .entity_mut(resource_entity)
             .insert(resource_history);
 
-        // A topology change that keeps the same client keeps the session's histories.
+        let history_lengths = |app: &App| {
+            let world = app.world();
+            (
+                world
+                    .get::<PredictionHistory<TestValue>>(entity)
+                    .unwrap()
+                    .len(),
+                world
+                    .get::<ConfirmedHistory<TestValue>>(entity)
+                    .unwrap()
+                    .len(),
+                world
+                    .get::<PredictionHistory<TestResource>>(resource_entity)
+                    .unwrap()
+                    .len(),
+            )
+        };
+
+        let connected = |peer| (Client, RemoteId(PeerId::Local(peer)), Connected);
         app.world_mut()
-            .resource_mut::<NetworkingMetadata>()
-            .set_changed();
-        app.update();
-        assert_eq!(
-            app.world()
-                .get::<PredictionHistory<TestValue>>(entity)
-                .unwrap()
-                .len(),
-            1
-        );
+            .spawn((connected(0), HostClient { buffer: Vec::new() }));
+        app.world_mut().spawn((connected(1), P2P::Joined));
+        assert_eq!(history_lengths(&app), (1, 1, 1));
 
-        // Disconnect client.
-        app.world_mut().resource_mut::<NetworkingMetadata>().mode = NetworkTopology::Undefined;
-
-        // Let histories clear.
-        app.update();
-
-        // Verify component's and resource's histories are cleared.
-        assert!(
-            app.world()
-                .get::<PredictionHistory<TestValue>>(entity)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            app.world()
-                .get::<ConfirmedHistory<TestValue>>(entity)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            app.world()
-                .get::<PredictionHistory<TestResource>>(resource_entity)
-                .unwrap()
-                .is_empty(),
-            "a resource's entity outlives the connection, and so would its history"
-        );
+        app.world_mut().spawn(connected(2));
+        assert_eq!(history_lengths(&app), (0, 0, 0));
     }
 
     #[test]
