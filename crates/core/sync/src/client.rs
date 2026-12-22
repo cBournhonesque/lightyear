@@ -1,5 +1,5 @@
-/*! Handles syncing the time between the client and the server
-*/
+//! Handles syncing the time between the client and the server
+
 use crate::plugin::TimelineSyncPlugin;
 use crate::prelude::client::RemoteTimeline;
 use crate::timeline::input::InputTimelineConfig;
