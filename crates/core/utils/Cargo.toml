@@ -11,7 +11,7 @@ repository = "https://github.com/cBournhonesque/lightyear"
 [features]
 default = ["bevy"]
 # The utilities built on Bevy (collections, ECS helpers, registries, reflection of the buffers).
-# Without it the crate holds only the free list, the sequence buffer and the wrapping ids.
+# Without it the crate holds the free list, the ready and sequence buffers and the wrapping ids.
 bevy = [
   "dep:bevy_ecs",
   "dep:bevy_platform",
