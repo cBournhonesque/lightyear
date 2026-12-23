@@ -1,6 +1,7 @@
 //! Wrapper around a min-heap
 use alloc::collections::BinaryHeap;
 use alloc::{vec, vec::Vec};
+#[cfg(feature = "bevy")]
 use bevy_reflect::Reflect;
 use core::cmp::Ordering;
 
@@ -10,7 +11,8 @@ use core::cmp::Ordering;
 /// when the key associated with the item is less than or equal to the current key
 ///
 /// The most recent item (by associated key) is returned first
-#[derive(Clone, Debug, Reflect)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "bevy", derive(Reflect))]
 pub struct ReadyBuffer<K, T> {
     // TODO: compare performance with a SequenceBuffer of fixed size
     // TODO: add a maximum size to the buffer. The elements that are farther away from being ready dont' get added?
@@ -171,7 +173,8 @@ impl<K: Ord + Clone, T> ReadyBuffer<K, T> {
     }
 }
 
-#[derive(Clone, Debug, Reflect)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "bevy", derive(Reflect))]
 pub struct ItemWithReadyKey<K, T> {
     pub key: K,
     pub item: T,
