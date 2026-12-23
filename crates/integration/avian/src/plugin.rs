@@ -180,7 +180,8 @@ pub struct LightyearAvianPlugin {
     /// and proxy keys, the physics/substep clocks, joint-motor warm-start state when the integration's
     /// `xpbd_joints` feature is enabled (`avian_xpbd_joints` on the `lightyear` facade), and optional
     /// island/sleeping state.
-    /// `CollidingEntities` is rebuilt from the restored contact graph before replay.
+    /// Before replay, cleanup prunes removed and disabled colliders, then rebuilds
+    /// `CollidingEntities`. It preserves other contacts' cached impulses and emits no events.
     ///
     /// Enable this for deterministic or input-only replication. Persistent collider-tree data is
     /// cloned into prediction history every tick, which can still be expensive for very large
@@ -196,6 +197,12 @@ pub struct LightyearAvianPlugin {
     ///
     /// If Avian's `IslandPlugin` is enabled, island rollback state is registered automatically
     /// during `finish()`. If `IslandSleepingPlugin` is also enabled, sleeping state is rolled back too.
+    ///
+    /// If you despawn or disable dynamic or kinematic bodies within the rollback window, disable
+    /// **both** island plugins on all peers. Cleanup skips contacts on incomplete islands, but
+    /// Avian can still panic even with sleeping off. `ColliderDisabled` keeps the body in its
+    /// island.
+    ///
     /// Pending joint changes are also restored when Avian's island solver is present. Install and
     /// finish this plugin before initializing [`PhysicsSchedule`] so the integration can checkpoint
     /// that solver's message reader without losing its scheduling or pending work.
