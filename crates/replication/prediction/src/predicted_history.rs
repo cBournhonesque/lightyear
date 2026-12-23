@@ -21,6 +21,9 @@ use bevy_replicon::shared::replication::storage::ReplicationStorage;
 use bevy_utils::prelude::DebugName;
 use core::fmt::{self, Debug, Display};
 use core::ops::{Deref, DerefMut};
+use lightyear_connection::client::{Client, Connected};
+use lightyear_connection::host::HostClient;
+use lightyear_connection::p2p::P2P;
 use lightyear_core::history_buffer::{HistoryBuffer, HistoryState};
 use lightyear_core::prelude::{ConfirmedHistory, LocalTimeline};
 use lightyear_core::tick::Tick;
@@ -195,6 +198,38 @@ pub(crate) fn handle_local_timeline_shift_prediction_history<C: Component>(
             "shifted prediction history ticks"
         );
     }
+}
+
+/// Clear a component's prediction and confirmed histories from all entities when a conventional
+/// client connects, so that a rollback cannot restore a value from a previous connection.
+///
+/// Replicated entities are despawned on disconnect along with their histories. This handles the
+/// entities that outlive the connection, such as resources and entities that are not replicated.
+///
+/// The histories are cleared when the next connection starts instead of when the last one ends.
+/// If the client is despawned while it is [`Connected`], history is still recorded until the
+/// topology is refreshed in `PostUpdate`, which is after `Remove<Connected>` is triggered.
+pub(crate) fn clear_history_on_client_connect<C: Component>(
+    trigger: On<Add<Connected>>,
+    clients: Query<(), (With<Client>, Without<HostClient>, Without<P2P>)>,
+    mut prediction_histories: Query<&mut PredictionHistory<C>>,
+    mut confirmed_histories: Query<&mut ConfirmedHistory<C>>,
+) {
+    if !clients.contains(trigger.entity) {
+        return;
+    }
+    for mut history in &mut prediction_histories {
+        history.clear();
+    }
+    for mut history in &mut confirmed_histories {
+        history.clear();
+    }
+    trace!(
+        target: "lightyear_debug::prediction",
+        kind = "prediction_history_cleared",
+        component = ?DebugName::type_name::<C>(),
+        "cleared prediction history because a client connected"
+    );
 }
 
 pub(crate) fn handle_local_timeline_shift_history_diff_receiver<C: RepliconDiffable>(
@@ -648,10 +683,13 @@ pub(crate) unsafe fn snap_to_confirmed_component<C: SyncComponent>(
 mod tests {
     use super::*;
     use crate::manager::{RollbackPolicy, StateRollbackMetadata};
+    use alloc::vec::Vec;
     use bevy_app::{App, Update};
     use bevy_ecs::entity_disabling::Disabled;
     use bevy_ecs::system::RunSystemOnce;
     use bevy_replicon::shared::replication::diff::diff_index::DiffIndex;
+    use lightyear_connection::network_topology::NetworkingMetadata;
+    use lightyear_core::id::{PeerId, RemoteId};
     use lightyear_core::prelude::FrameInterpolationHistory;
     use lightyear_sync::prelude::LocalTimelineSync;
     use lightyear_sync::timeline::input::InputDelayConfig;
@@ -762,6 +800,61 @@ mod tests {
             .get::<PredictionHistory<TestValue>>(entity)
             .unwrap();
         assert_eq!(history.get(Tick(0)), Some(&TestValue(2.0)));
+    }
+
+    #[derive(Resource, Clone, Debug, PartialEq)]
+    struct TestResource(u32);
+
+    /// Histories on entities that outlive a connection are cleared when a client connects again.
+    /// Host-clients and P2P links do not start a new prediction session, so they clear nothing.
+    #[test]
+    fn histories_clear_when_a_client_connects() {
+        let mut app = App::new();
+        app.init_resource::<NetworkingMetadata>();
+        app.add_observer(clear_history_on_client_connect::<TestValue>);
+        app.add_observer(clear_history_on_client_connect::<TestResource>);
+
+        let mut prediction = PredictionHistory::<TestValue>::default();
+        prediction.add_predicted(Tick(5), Some(TestValue(5.0)));
+        let mut confirmed = ConfirmedHistory::<TestValue>::default();
+        confirmed.insert_present(Tick(5), TestValue(5.0));
+        let entity = app.world_mut().spawn((prediction, confirmed)).id();
+
+        app.insert_resource(TestResource(0));
+        let resource_id = app.world().component_id::<TestResource>().unwrap();
+        let resource_entity = app.world().resource_entities().get(resource_id).unwrap();
+        let mut resource_history = PredictionHistory::<TestResource>::default();
+        resource_history.add_predicted(Tick(5), Some(TestResource(5)));
+        app.world_mut()
+            .entity_mut(resource_entity)
+            .insert(resource_history);
+
+        let history_lengths = |app: &App| {
+            let world = app.world();
+            (
+                world
+                    .get::<PredictionHistory<TestValue>>(entity)
+                    .unwrap()
+                    .len(),
+                world
+                    .get::<ConfirmedHistory<TestValue>>(entity)
+                    .unwrap()
+                    .len(),
+                world
+                    .get::<PredictionHistory<TestResource>>(resource_entity)
+                    .unwrap()
+                    .len(),
+            )
+        };
+
+        let connected = |peer| (Client, RemoteId(PeerId::Local(peer)), Connected);
+        app.world_mut()
+            .spawn((connected(0), HostClient { buffer: Vec::new() }));
+        app.world_mut().spawn((connected(1), P2P::Joined));
+        assert_eq!(history_lengths(&app), (1, 1, 1));
+
+        app.world_mut().spawn(connected(2));
+        assert_eq!(history_lengths(&app), (0, 0, 0));
     }
 
     #[test]

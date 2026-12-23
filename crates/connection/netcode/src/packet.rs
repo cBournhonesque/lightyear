@@ -570,6 +570,9 @@ impl Packet {
             packet.decrypt_token_data(key)?;
             return Ok(Packet::Request(packet));
         }
+        if !(1..=8).contains(&sequence_len) {
+            return Err(Error::InvalidSequenceBytes(sequence_len as u8).into());
+        }
         if buf_len < size_of::<u8>() + sequence_len + MAC_BYTES {
             // should at least have prefix byte, sequence and mac
             return Err(Error::TooSmall.into());
@@ -932,5 +935,30 @@ mod tests {
         assert_eq!(payload.len(), 100);
         assert!(payload.as_ptr() >= received_range.start);
         assert!(payload.as_ptr_range().end <= received_range.end);
+    }
+
+    #[test]
+    fn sequence_length_outside_one_to_eight_bytes_is_rejected() {
+        let packet_key = generate_key();
+        let protocol_id = 0x1234_5678_9abc_def0;
+        for sequence_len in [0, 9, 10, 11, 12, 13, 14, 15u8] {
+            let mut buf = Vec::new();
+            buf.push((sequence_len << 4) | Packet::KEEP_ALIVE);
+            buf.resize(1 + sequence_len as usize + MAC_BYTES, 0);
+
+            let result = Packet::read(
+                recv_payload_from_bytes(buf.into()),
+                protocol_id,
+                0,
+                packet_key,
+                Some(&mut ReplayProtection::new()),
+                0xff,
+            );
+
+            assert!(matches!(
+                result,
+                Err(NetcodeError::Packet(Error::InvalidSequenceBytes(len))) if len == sequence_len
+            ));
+        }
     }
 }

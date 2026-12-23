@@ -1,5 +1,7 @@
 //! This module contains the [`Channel`] trait
-use crate::channel::fragments::DEFAULT_MAX_FRAGMENTED_MESSAGE_SIZE;
+use crate::channel::fragments::{
+    DEFAULT_MAX_FRAGMENTED_MESSAGE_SIZE, DEFAULT_MAX_UNFINISHED_FRAGMENTED_BYTES,
+};
 use crate::channel::receive::ChannelReceive;
 use crate::channel::receive::DEFAULT_MAX_HELD_ORDERED_BYTES;
 use crate::channel::registry::{ChannelId, ChannelKind};
@@ -218,6 +220,9 @@ pub struct Transport {
     fragment_size: usize,
     /// Maximum size of a message reassembled from received fragments.
     max_fragmented_message_size: usize,
+    /// Maximum bytes reserved by unfinished fragmented messages, per receiving channel.
+    max_unfinished_fragmented_bytes: usize,
+    /// Maximum bytes of messages held ahead of a missing one, per ordered reliable channel.
     max_held_ordered_bytes: usize,
     pub compression: CompressionConfig,
 
@@ -253,6 +258,7 @@ impl Transport {
             compression_scratch: CompressionScratch::default(),
             fragment_size: FRAGMENT_SIZE,
             max_fragmented_message_size: DEFAULT_MAX_FRAGMENTED_MESSAGE_SIZE,
+            max_unfinished_fragmented_bytes: DEFAULT_MAX_UNFINISHED_FRAGMENTED_BYTES,
             max_held_ordered_bytes: DEFAULT_MAX_HELD_ORDERED_BYTES,
             compression: CompressionConfig::default(),
             packet_message_acks: Default::default(),
@@ -277,19 +283,74 @@ impl Transport {
     /// The size is checked against the fragment count declared by the remote peer (rounded up to
     /// whole fragments) before the reassembly buffer is allocated. Larger messages are rejected.
     /// Defaults to 16 MiB.
-    pub fn with_max_fragmented_message_size(mut self, max_size: usize) -> Self {
-        self.set_max_fragmented_message_size(max_size);
-        self
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageLimitsConflict`] if `max_size` is larger than the limit set with
+    /// [`Self::with_max_unfinished_fragmented_bytes`] or [`Self::with_max_held_ordered_bytes`],
+    /// since a message of that size could be rejected on its own. Raise those limits first.
+    pub fn with_max_fragmented_message_size(
+        mut self,
+        max_size: usize,
+    ) -> Result<Self, MessageLimitsConflict> {
+        self.set_max_fragmented_message_size(max_size)?;
+        Ok(self)
     }
 
     /// Sets the maximum size, in bytes, of a message reassembled from received fragments.
     ///
     /// See [`Self::with_max_fragmented_message_size`].
-    pub fn set_max_fragmented_message_size(&mut self, max_size: usize) {
+    pub fn set_max_fragmented_message_size(
+        &mut self,
+        max_size: usize,
+    ) -> Result<(), MessageLimitsConflict> {
+        check_unfinished_fragmented_bytes(max_size, self.max_unfinished_fragmented_bytes)?;
+        check_held_ordered_bytes(max_size, self.max_held_ordered_bytes)?;
         self.max_fragmented_message_size = max_size;
         self.receivers
             .values_mut()
             .for_each(|channel| channel.set_max_fragmented_message_size(max_size));
+        Ok(())
+    }
+
+    /// Sets the maximum number of bytes, per receiving channel, that fragmented messages which
+    /// are not complete yet may reserve.
+    ///
+    /// The first fragment of a message reserves its whole reassembly buffer (its declared size,
+    /// rounded up to whole fragments), which is released when the message completes or is
+    /// discarded (on unreliable channels once it stops receiving fragments, on sequenced channels
+    /// once a newer message arrives). A first fragment that would take the total over this
+    /// limit is rejected. Since the rejected fragment's packet is still acknowledged, a reliable
+    /// channel never receives that message, so treat the error as fatal for the link. Defaults
+    /// to 64 MiB.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageLimitsConflict`] if `max_bytes` is smaller than the limit set with
+    /// [`Self::with_max_fragmented_message_size`], since a message of that size could never be
+    /// received. Lower that limit first.
+    pub fn with_max_unfinished_fragmented_bytes(
+        mut self,
+        max_bytes: usize,
+    ) -> Result<Self, MessageLimitsConflict> {
+        self.set_max_unfinished_fragmented_bytes(max_bytes)?;
+        Ok(self)
+    }
+
+    /// Sets the maximum number of bytes, per receiving channel, that fragmented messages which
+    /// are not complete yet may reserve.
+    ///
+    /// See [`Self::with_max_unfinished_fragmented_bytes`].
+    pub fn set_max_unfinished_fragmented_bytes(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<(), MessageLimitsConflict> {
+        check_unfinished_fragmented_bytes(self.max_fragmented_message_size, max_bytes)?;
+        self.max_unfinished_fragmented_bytes = max_bytes;
+        self.receivers
+            .values_mut()
+            .for_each(|channel| channel.set_max_unfinished_fragmented_bytes(max_bytes));
+        Ok(())
     }
 
     /// Sets the maximum number of bytes an ordered reliable channel holds in received messages
@@ -299,20 +360,37 @@ impl Transport {
     /// the next message to deliver. A peer only gets there by sending far ahead of what it lets
     /// arrive: since the rejected message's packet is still acknowledged, the channel can't
     /// deliver past it, so treat the error as fatal for the link. Defaults to 64 MiB.
-    pub fn with_max_held_ordered_bytes(mut self, max_bytes: usize) -> Self {
-        self.set_max_held_ordered_bytes(max_bytes);
-        self
+    ///
+    /// Messages count with their decompressed size, so with compression, keep this limit at
+    /// least as large as [`CompressionConfig::max_decompressed_payload_size`] too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageLimitsConflict`] if `max_bytes` is smaller than the limit set with
+    /// [`Self::with_max_fragmented_message_size`], since a message of that size would be rejected
+    /// whenever it completes before an earlier one. Lower that limit first.
+    pub fn with_max_held_ordered_bytes(
+        mut self,
+        max_bytes: usize,
+    ) -> Result<Self, MessageLimitsConflict> {
+        self.set_max_held_ordered_bytes(max_bytes)?;
+        Ok(self)
     }
 
     /// Sets the maximum number of bytes an ordered reliable channel holds in received messages
     /// it can't deliver yet.
     ///
     /// See [`Self::with_max_held_ordered_bytes`].
-    pub fn set_max_held_ordered_bytes(&mut self, max_bytes: usize) {
+    pub fn set_max_held_ordered_bytes(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<(), MessageLimitsConflict> {
+        check_held_ordered_bytes(self.max_fragmented_message_size, max_bytes)?;
         self.max_held_ordered_bytes = max_bytes;
         self.receivers
             .values_mut()
             .for_each(|channel| channel.set_max_held_ordered_bytes(max_bytes));
+        Ok(())
     }
 
     /// Sets the policy used to classify unacknowledged packets as lost.
@@ -338,6 +416,54 @@ impl Transport {
     pub fn packet_payload_pool_misses(&self) -> usize {
         self.packet_manager.payload_pool_misses()
     }
+}
+
+/// Error returned when a per-channel byte limit is smaller than the maximum size of a fragmented
+/// message, so that a message of an allowed size could be rejected on its own.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageLimitsConflict {
+    /// The limit on unfinished fragmented messages is too small.
+    #[error(
+        "max fragmented message size {max_fragmented_message_size} is larger than the bytes unfinished fragmented messages may reserve ({max_unfinished_fragmented_bytes})"
+    )]
+    UnfinishedFragmentedBytes {
+        max_fragmented_message_size: usize,
+        max_unfinished_fragmented_bytes: usize,
+    },
+    /// The limit on messages held by an ordered channel is too small.
+    #[error(
+        "max fragmented message size {max_fragmented_message_size} is larger than the bytes an ordered channel may hold ({max_held_ordered_bytes})"
+    )]
+    HeldOrderedBytes {
+        max_fragmented_message_size: usize,
+        max_held_ordered_bytes: usize,
+    },
+}
+
+fn check_unfinished_fragmented_bytes(
+    max_fragmented_message_size: usize,
+    max_unfinished_fragmented_bytes: usize,
+) -> Result<(), MessageLimitsConflict> {
+    if max_fragmented_message_size > max_unfinished_fragmented_bytes {
+        return Err(MessageLimitsConflict::UnfinishedFragmentedBytes {
+            max_fragmented_message_size,
+            max_unfinished_fragmented_bytes,
+        });
+    }
+    Ok(())
+}
+
+fn check_held_ordered_bytes(
+    max_fragmented_message_size: usize,
+    max_held_ordered_bytes: usize,
+) -> Result<(), MessageLimitsConflict> {
+    if max_fragmented_message_size > max_held_ordered_bytes {
+        return Err(MessageLimitsConflict::HeldOrderedBytes {
+            max_fragmented_message_size,
+            max_held_ordered_bytes,
+        });
+    }
+    Ok(())
 }
 
 impl Default for Transport {
@@ -487,6 +613,7 @@ impl Transport {
         let mut channel = ChannelReceive::new(ChannelKind::of::<C>(), &settings);
         channel.set_fragment_size(self.fragment_size);
         channel.set_max_fragmented_message_size(self.max_fragmented_message_size);
+        channel.set_max_unfinished_fragmented_bytes(self.max_unfinished_fragmented_bytes);
         channel.set_max_held_ordered_bytes(self.max_held_ordered_bytes);
         self.receivers.insert(channel_id, channel);
     }
@@ -580,6 +707,7 @@ impl Transport {
             let mut channel = ChannelReceive::new(r.channel_kind(), settings);
             channel.set_fragment_size(self.fragment_size);
             channel.set_max_fragmented_message_size(self.max_fragmented_message_size);
+            channel.set_max_unfinished_fragmented_bytes(self.max_unfinished_fragmented_bytes);
             channel.set_max_held_ordered_bytes(self.max_held_ordered_bytes);
             *r = channel;
         });
@@ -669,7 +797,11 @@ impl ReliableSettings {
 #[cfg(test)]
 mod transport_tests {
     use super::*;
+    use crate::channel::fragments::FragmentSender;
+    use crate::channel::receive::ChannelReceiveError;
+    use crate::packet::message::{MessageData, ReceiveMessage, SingleData};
     use bevy_ecs::world::World;
+    use lightyear_core::tick::Tick;
     use lightyear_link::LinkMtu;
 
     #[test]
@@ -696,6 +828,125 @@ mod transport_tests {
             world.get::<Transport>(entity).unwrap().fragment_size,
             expected_fragment_size
         );
+    }
+
+    #[test]
+    fn message_limits_that_conflict_are_refused() {
+        const MIB: usize = 1024 * 1024;
+        let mut transport = Transport::default();
+
+        // The defaults are 16 MiB for one message and 64 MiB for each of the two totals.
+        assert_eq!(
+            transport.set_max_unfinished_fragmented_bytes(16 * MIB - 1),
+            Err(MessageLimitsConflict::UnfinishedFragmentedBytes {
+                max_fragmented_message_size: 16 * MIB,
+                max_unfinished_fragmented_bytes: 16 * MIB - 1,
+            })
+        );
+        assert_eq!(
+            transport.set_max_held_ordered_bytes(16 * MIB - 1),
+            Err(MessageLimitsConflict::HeldOrderedBytes {
+                max_fragmented_message_size: 16 * MIB,
+                max_held_ordered_bytes: 16 * MIB - 1,
+            })
+        );
+        assert_eq!(
+            transport.set_max_fragmented_message_size(64 * MIB + 1),
+            Err(MessageLimitsConflict::UnfinishedFragmentedBytes {
+                max_fragmented_message_size: 64 * MIB + 1,
+                max_unfinished_fragmented_bytes: 64 * MIB,
+            })
+        );
+        // Raising one total isn't enough: the message has to fit in both.
+        assert_eq!(
+            transport.set_max_unfinished_fragmented_bytes(128 * MIB),
+            Ok(())
+        );
+        assert_eq!(
+            transport.set_max_fragmented_message_size(64 * MIB + 1),
+            Err(MessageLimitsConflict::HeldOrderedBytes {
+                max_fragmented_message_size: 64 * MIB + 1,
+                max_held_ordered_bytes: 64 * MIB,
+            })
+        );
+        // A refused value changes nothing.
+        assert_eq!(transport.max_fragmented_message_size, 16 * MIB);
+        assert_eq!(transport.max_unfinished_fragmented_bytes, 128 * MIB);
+        assert_eq!(transport.max_held_ordered_bytes, 64 * MIB);
+
+        // Totals with room for exactly one message of the maximum size are accepted.
+        assert_eq!(transport.set_max_held_ordered_bytes(128 * MIB), Ok(()));
+        assert_eq!(transport.set_max_fragmented_message_size(128 * MIB), Ok(()));
+        assert_eq!(transport.max_fragmented_message_size, 128 * MIB);
+        assert_eq!(transport.max_held_ordered_bytes, 128 * MIB);
+    }
+
+    #[test]
+    fn message_limits_reach_the_receiving_channels() {
+        struct LimitsChannel;
+
+        /// Checks the limits set below on a channel that hasn't received anything yet.
+        fn assert_limits(channel: &mut ChannelReceive) {
+            let mut receive = |data: MessageData| {
+                channel.buffer_recv(ReceiveMessage {
+                    data,
+                    remote_sent_tick: Tick(0),
+                    compression: CompressionConfig::DISABLED,
+                })
+            };
+            let first_fragment = |id, size| {
+                FragmentSender::new()
+                    .build_fragments(MessageId(id), Bytes::from(vec![1; size]))
+                    .swap_remove(0)
+                    .into()
+            };
+            let single =
+                |id, size| SingleData::new(Some(MessageId(id)), Bytes::from(vec![1; size])).into();
+
+            assert!(matches!(
+                receive(first_fragment(1, 3 * FRAGMENT_SIZE)),
+                Err(ChannelReceiveError::FragmentedMessageTooLarge { limit, .. })
+                    if limit == 2 * FRAGMENT_SIZE
+            ));
+            receive(first_fragment(1, 2 * FRAGMENT_SIZE)).unwrap();
+            assert!(matches!(
+                receive(first_fragment(2, 2 * FRAGMENT_SIZE)),
+                Err(ChannelReceiveError::UnfinishedFragmentedMessagesTooLarge { limit, .. })
+                    if limit == 3 * FRAGMENT_SIZE
+            ));
+            receive(single(3, 4 * FRAGMENT_SIZE)).unwrap();
+            assert!(matches!(
+                receive(single(4, 1)),
+                Err(ChannelReceiveError::OrderedMessagesTooLarge { limit, .. })
+                    if limit == 4 * FRAGMENT_SIZE
+            ));
+        }
+
+        let settings = ChannelSettings {
+            mode: ChannelMode::OrderedReliable(ReliableSettings::default()),
+            ..ChannelSettings::default()
+        };
+        let mut registry = ChannelRegistry::default();
+        let (_, channel_id) = registry.add_channel::<LimitsChannel>(settings);
+        let mut transport = Transport::default();
+        transport.add_channel_receive::<LimitsChannel>(settings, channel_id);
+        transport
+            .set_max_fragmented_message_size(2 * FRAGMENT_SIZE)
+            .unwrap();
+        transport
+            .set_max_unfinished_fragmented_bytes(3 * FRAGMENT_SIZE)
+            .unwrap();
+        transport
+            .set_max_held_ordered_bytes(4 * FRAGMENT_SIZE)
+            .unwrap();
+
+        // A channel that existed before the limits were set.
+        assert_limits(transport.receivers.get_mut(&channel_id).unwrap());
+        transport.reset(&registry);
+        assert_limits(transport.receivers.get_mut(&channel_id).unwrap());
+        // A channel added after the limits were set.
+        transport.add_channel_receive::<LimitsChannel>(settings, channel_id);
+        assert_limits(transport.receivers.get_mut(&channel_id).unwrap());
     }
 
     #[test]

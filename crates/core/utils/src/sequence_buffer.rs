@@ -48,9 +48,7 @@ impl<K: WrappedId, T, const N: usize> SequenceBuffer<K, T, N> {
     }
 
     pub fn clear(&mut self) {
-        for i in 0..N {
-            self.buffer[i] = None;
-        }
+        self.buffer.fill_with(|| None);
     }
 
     fn index(&self, key: &K) -> usize {

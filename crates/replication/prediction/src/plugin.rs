@@ -6,7 +6,7 @@ use crate::manager::{LastConfirmedInput, PredictionManager};
 use crate::predicted_history::{
     PredictionHistory, add_history_diff_receiver, add_prediction_history,
     apply_component_removal_predicted, backfill_confirmed_history_on_predicted,
-    handle_local_timeline_shift_history_diff_receiver,
+    clear_history_on_client_connect, handle_local_timeline_shift_history_diff_receiver,
     handle_local_timeline_shift_prediction_history, prune_confirmed_history,
     prune_history_diff_receiver, snap_to_confirmed_during_rollback, update_prediction_history,
 };
@@ -144,6 +144,8 @@ pub fn add_non_networked_rollback_systems<C: Component<Mutability = Mutable> + C
     // server tick space. Shifting them can move authoritative state into the
     // future and make rollback prefer it over later server updates.
     app.add_observer(handle_local_timeline_shift_prediction_history::<C>);
+    app.add_observer(clear_history_on_client_connect::<C>);
+
     app.add_systems(
         FixedPostUpdate,
         update_prediction_history::<C>.in_set(PredictionSystems::UpdateHistory),
@@ -194,11 +196,13 @@ pub(crate) fn add_prediction_systems<C: SyncComponent>(app: &mut App) {
 
     app.add_observer(apply_component_removal_predicted::<C>);
     app.add_observer(handle_local_timeline_shift_prediction_history::<C>);
+    app.add_observer(clear_history_on_client_connect::<C>);
     app.add_observer(add_prediction_history::<C>);
     app.add_observer(backfill_confirmed_history_on_predicted::<C>);
     app.world_mut()
         .resource_mut::<PredictionRegistry>()
         .set_snap_to_confirmed::<C>();
+
     app.add_systems(
         FixedPostUpdate,
         // we need to run this during fixed update to know accurately the history for each tick
