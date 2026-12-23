@@ -189,19 +189,29 @@ impl ConnectionCache {
         self.clients.remove(&client_id);
     }
 
-    /// Drops the state kept for `entity` once its link is gone.
+    /// Drops the state kept for `entity` once its link is gone. A pending connection moves to
+    /// another link mapped to the same client ID, if any, since that link may still answer.
     fn forget(&mut self, entity: Entity) {
         let Some(client_id) = self.client_id_map.remove(&entity) else {
             return;
         };
-        if self
-            .clients
-            .get(&client_id)
-            .is_some_and(|conn| conn.entity == entity)
-        {
-            self.clients.remove(&client_id);
-            self.replay_protection.remove(&client_id);
+        let Some(conn) = self.clients.get_mut(&client_id) else {
+            return;
+        };
+        if conn.entity != entity {
+            return;
         }
+        if !conn.is_connected()
+            && let Some(other_link) = self
+                .client_id_map
+                .iter()
+                .find_map(|(link, id)| (*id == client_id).then_some(*link))
+        {
+            conn.entity = other_link;
+            return;
+        }
+        self.clients.remove(&client_id);
+        self.replay_protection.remove(&client_id);
     }
 
     fn clear(&mut self) {
@@ -846,6 +856,7 @@ impl<Ctx> Server<Ctx> {
         let client = self.conn_cache.clients.get_mut(&id).unwrap();
 
         client.connect();
+        client.entity = entity;
         client.last_send_time = self.time;
         client.last_receive_time = self.time;
         let user_data = client.user_data;
@@ -1356,6 +1367,55 @@ mod tests {
         assert!(inner.conn_cache.client_id_map.is_empty());
         assert!(inner.conn_cache.clients.is_empty());
         assert!(inner.conn_cache.replay_protection.is_empty());
+    }
+
+    fn answer_challenge(app: &mut App, server: Entity, client_id: ClientId, link: Entity) {
+        let mut netcode = app.world_mut().get_mut::<NetcodeServer>(server).unwrap();
+        let inner = &mut netcode.inner;
+        let token = ChallengeToken {
+            client_id,
+            user_data: [0; USER_DATA_BYTES],
+        }
+        .encrypt(0, &inner.challenge_key)
+        .unwrap();
+        let response = ResponsePacket { sequence: 0, token };
+        inner.process_connection_response(response, link).unwrap();
+    }
+
+    #[test]
+    fn a_despawned_link_keeps_the_client_connected_through_another_link() {
+        let (mut app, server) = server_app();
+        let first = pending_link(&mut app, server, 1);
+        let second = pending_link(&mut app, server, 1);
+        answer_challenge(&mut app, server, 1, first);
+
+        app.world_mut().despawn(second);
+
+        let inner = &app.world().get::<NetcodeServer>(server).unwrap().inner;
+        assert_eq!(inner.client_entity(1), Some(first));
+        assert_eq!(inner.num_connected_clients(), 1);
+    }
+
+    #[test]
+    fn a_despawned_link_leaves_its_pending_connection_to_another_link() {
+        let (mut app, server) = server_app();
+        let first = pending_link(&mut app, server, 1);
+        let second = pending_link(&mut app, server, 1);
+
+        app.world_mut().despawn(second);
+
+        let inner = &app.world().get::<NetcodeServer>(server).unwrap().inner;
+        assert_eq!(
+            inner.conn_cache.find_by_entity(&first).unwrap().entity,
+            first
+        );
+        assert!(inner.conn_cache.replay_protection.contains_key(&1));
+
+        answer_challenge(&mut app, server, 1, first);
+
+        let inner = &app.world().get::<NetcodeServer>(server).unwrap().inner;
+        assert_eq!(inner.client_entity(1), Some(first));
+        assert_eq!(inner.num_connected_clients(), 1);
     }
 
     const TEST_PROTOCOL_ID: u64 = 0x1122334455667788;
