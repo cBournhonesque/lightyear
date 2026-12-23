@@ -148,6 +148,25 @@ mod disconnection_log_tests {
         });
     }
 
+    /// The server despawns the link of a connected client without disconnecting it first. The
+    /// server must not emit Lightyear errors, even past the netcode timeout, and the client must
+    /// end up disconnected.
+    #[test]
+    fn despawning_a_connected_link_does_not_emit_error_logs() {
+        with_lightyear_error_capture(|capture| {
+            let mut stepper = ClientServerStepper::from_config(StepperConfig::single());
+            use_single_threaded_schedules(&mut stepper);
+            let server_client = stepper.client_of_entities[0];
+
+            capture.clear();
+            stepper.server_app.world_mut().despawn(server_client);
+            stepper.frame_step_server_first(400);
+
+            assert!(stepper.client(0).contains::<Disconnected>());
+            assert_no_lightyear_errors(capture);
+        });
+    }
+
     /// Regression test for https://github.com/cBournhonesque/lightyear/issues/949.
     ///
     /// Aeronet translates an abruptly closed WebTransport session into `Unlinked`. Inject that

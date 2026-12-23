@@ -189,22 +189,19 @@ impl ConnectionCache {
         self.clients.remove(&client_id);
     }
 
-    /// Drops the state kept for `entity` once its link is gone, unless its client is
-    /// connected: the disconnect path removes that one.
+    /// Drops the state kept for `entity` once its link is gone.
     fn forget(&mut self, entity: Entity) {
-        let Some(&client_id) = self.client_id_map.get(&entity) else {
+        let Some(client_id) = self.client_id_map.remove(&entity) else {
             return;
         };
-        if let Some(conn) = self.clients.get(&client_id)
-            && conn.entity == entity
+        if self
+            .clients
+            .get(&client_id)
+            .is_some_and(|conn| conn.entity == entity)
         {
-            if conn.is_connected() {
-                return;
-            }
             self.clients.remove(&client_id);
             self.replay_protection.remove(&client_id);
         }
-        self.client_id_map.remove(&entity);
     }
 
     fn clear(&mut self) {
@@ -1145,8 +1142,8 @@ impl<Ctx> Server<Ctx> {
         self.disconnect(*client_id, sender)
     }
 
-    /// Drops the state kept for a link that is gone: its queued netcode packets and, unless its
-    /// client is connected, its pending connection.
+    /// Drops the state kept for a link that is gone: its queued netcode packets and its
+    /// connection. This does not call `on_disconnect` or send disconnect packets.
     pub(crate) fn forget_link(&mut self, entity: Entity) {
         self.send_queue.remove(&entity);
         self.conn_cache.forget(entity);
@@ -1339,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn a_despawned_link_leaves_a_connected_client_to_the_disconnect_path() {
+    fn a_despawned_link_leaves_no_netcode_state_for_a_connected_client() {
         let (mut app, server) = server_app();
         let link = pending_link(&mut app, server, 1);
         app.world_mut()
@@ -1355,7 +1352,10 @@ mod tests {
         app.world_mut().despawn(link);
 
         let inner = &app.world().get::<NetcodeServer>(server).unwrap().inner;
-        assert!(inner.conn_cache.find_by_entity(&link).is_some());
+        assert!(inner.send_queue.is_empty());
+        assert!(inner.conn_cache.client_id_map.is_empty());
+        assert!(inner.conn_cache.clients.is_empty());
+        assert!(inner.conn_cache.replay_protection.is_empty());
     }
 
     const TEST_PROTOCOL_ID: u64 = 0x1122334455667788;
