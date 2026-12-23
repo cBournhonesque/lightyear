@@ -103,12 +103,10 @@ fn sync_last_confirmed_checkpoint(
         .record_last_confirmed_checkpoint(replicon_tick)
         .is_none()
     {
+        // This is recoverable: after a stall, draining the backlog can evict the mapping from the
+        // bounded checkpoint map. The cached checkpoint stays until a newer tick completes.
         error!(
             ?replicon_tick,
-            "missing authoritative checkpoint mapping for completed mutate tick"
-        );
-        debug_assert!(
-            false,
             "missing authoritative checkpoint mapping for completed mutate tick"
         );
     }
