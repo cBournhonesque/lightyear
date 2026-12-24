@@ -189,6 +189,31 @@ impl ConnectionCache {
         self.clients.remove(&client_id);
     }
 
+    /// Drops the state kept for `entity` once its link is gone. A pending connection moves to
+    /// another link mapped to the same client ID, if any, since that link may still answer.
+    fn forget(&mut self, entity: Entity) {
+        let Some(client_id) = self.client_id_map.remove(&entity) else {
+            return;
+        };
+        let Some(conn) = self.clients.get_mut(&client_id) else {
+            return;
+        };
+        if conn.entity != entity {
+            return;
+        }
+        if !conn.is_connected()
+            && let Some(other_link) = self
+                .client_id_map
+                .iter()
+                .find_map(|(link, id)| (*id == client_id).then_some(*link))
+        {
+            conn.entity = other_link;
+            return;
+        }
+        self.clients.remove(&client_id);
+        self.replay_protection.remove(&client_id);
+    }
+
     fn clear(&mut self) {
         self.clients.clear();
         self.client_ids_scratch.clear();
@@ -831,6 +856,7 @@ impl<Ctx> Server<Ctx> {
         let client = self.conn_cache.clients.get_mut(&id).unwrap();
 
         client.connect();
+        client.entity = entity;
         client.last_send_time = self.time;
         client.last_receive_time = self.time;
         let user_data = client.user_data;
@@ -1127,6 +1153,13 @@ impl<Ctx> Server<Ctx> {
         self.disconnect(*client_id, sender)
     }
 
+    /// Drops the state kept for a link that is gone: its queued netcode packets and its
+    /// connection. This does not call `on_disconnect` or send disconnect packets.
+    pub(crate) fn forget_link(&mut self, entity: Entity) {
+        self.send_queue.remove(&entity);
+        self.conn_cache.forget(entity);
+    }
+
     /// Disconnects all clients.
     pub fn disconnect_all(&mut self, sender: &mut LinkSender) -> Result<()> {
         debug!("Server preparing to disconnect all clients");
@@ -1189,6 +1222,7 @@ mod tests {
     use lightyear_connection::server::Stopped;
 
     use crate::server_plugin::{NetcodeConfig, NetcodeServer, NetcodeServerPlugin};
+    use lightyear_link::prelude::LinkOf;
 
     #[test]
     fn stopped_resets_netcode_runtime_state() {
@@ -1250,6 +1284,138 @@ mod tests {
         assert!(inner.client_errors.is_empty());
         assert!(inner.cfg.context.connections.is_empty());
         assert!(inner.cfg.context.disconnections.is_empty());
+    }
+
+    fn server_app() -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins(NetcodeServerPlugin);
+        let server = app
+            .world_mut()
+            .spawn(NetcodeServer::new(NetcodeConfig::default()))
+            .id();
+        (app, server)
+    }
+
+    fn pending_link(app: &mut App, server: Entity, client_id: ClientId) -> Entity {
+        let link = app.world_mut().spawn(LinkOf { endpoint: server }).id();
+        let mut netcode = app.world_mut().get_mut::<NetcodeServer>(server).unwrap();
+        let inner = &mut netcode.inner;
+        inner.conn_cache.add(
+            client_id,
+            link,
+            10,
+            [1; PRIVATE_KEY_BYTES],
+            [2; PRIVATE_KEY_BYTES],
+            [0; USER_DATA_BYTES],
+        );
+        inner
+            .send_queue
+            .insert(link, vec![SendPayload::from_static(&[4])]);
+        link
+    }
+
+    #[test]
+    fn a_despawned_link_leaves_no_netcode_state() {
+        let (mut app, server) = server_app();
+        let link = pending_link(&mut app, server, 1);
+
+        app.world_mut().despawn(link);
+
+        let inner = &app.world().get::<NetcodeServer>(server).unwrap().inner;
+        assert!(inner.send_queue.is_empty());
+        assert!(inner.conn_cache.client_id_map.is_empty());
+        assert!(inner.conn_cache.clients.is_empty());
+        assert!(inner.conn_cache.replay_protection.is_empty());
+    }
+
+    #[test]
+    fn a_despawned_link_keeps_the_connection_its_client_moved_to() {
+        let (mut app, server) = server_app();
+        let first = pending_link(&mut app, server, 1);
+        let second = pending_link(&mut app, server, 1);
+
+        app.world_mut().despawn(first);
+
+        let inner = &app.world().get::<NetcodeServer>(server).unwrap().inner;
+        assert!(!inner.send_queue.contains_key(&first));
+        assert!(!inner.conn_cache.client_id_map.contains_key(&first));
+        assert_eq!(
+            inner.conn_cache.find_by_entity(&second).unwrap().entity,
+            second
+        );
+        assert!(inner.conn_cache.replay_protection.contains_key(&1));
+    }
+
+    #[test]
+    fn a_despawned_link_leaves_no_netcode_state_for_a_connected_client() {
+        let (mut app, server) = server_app();
+        let link = pending_link(&mut app, server, 1);
+        app.world_mut()
+            .get_mut::<NetcodeServer>(server)
+            .unwrap()
+            .inner
+            .conn_cache
+            .clients
+            .get_mut(&1)
+            .unwrap()
+            .connect();
+
+        app.world_mut().despawn(link);
+
+        let inner = &app.world().get::<NetcodeServer>(server).unwrap().inner;
+        assert!(inner.send_queue.is_empty());
+        assert!(inner.conn_cache.client_id_map.is_empty());
+        assert!(inner.conn_cache.clients.is_empty());
+        assert!(inner.conn_cache.replay_protection.is_empty());
+    }
+
+    fn answer_challenge(app: &mut App, server: Entity, client_id: ClientId, link: Entity) {
+        let mut netcode = app.world_mut().get_mut::<NetcodeServer>(server).unwrap();
+        let inner = &mut netcode.inner;
+        let token = ChallengeToken {
+            client_id,
+            user_data: [0; USER_DATA_BYTES],
+        }
+        .encrypt(0, &inner.challenge_key)
+        .unwrap();
+        let response = ResponsePacket { sequence: 0, token };
+        inner.process_connection_response(response, link).unwrap();
+    }
+
+    #[test]
+    fn a_despawned_link_keeps_the_client_connected_through_another_link() {
+        let (mut app, server) = server_app();
+        let first = pending_link(&mut app, server, 1);
+        let second = pending_link(&mut app, server, 1);
+        answer_challenge(&mut app, server, 1, first);
+
+        app.world_mut().despawn(second);
+
+        let inner = &app.world().get::<NetcodeServer>(server).unwrap().inner;
+        assert_eq!(inner.client_entity(1), Some(first));
+        assert_eq!(inner.num_connected_clients(), 1);
+    }
+
+    #[test]
+    fn a_despawned_link_leaves_its_pending_connection_to_another_link() {
+        let (mut app, server) = server_app();
+        let first = pending_link(&mut app, server, 1);
+        let second = pending_link(&mut app, server, 1);
+
+        app.world_mut().despawn(second);
+
+        let inner = &app.world().get::<NetcodeServer>(server).unwrap().inner;
+        assert_eq!(
+            inner.conn_cache.find_by_entity(&first).unwrap().entity,
+            first
+        );
+        assert!(inner.conn_cache.replay_protection.contains_key(&1));
+
+        answer_challenge(&mut app, server, 1, first);
+
+        let inner = &app.world().get::<NetcodeServer>(server).unwrap().inner;
+        assert_eq!(inner.client_entity(1), Some(first));
+        assert_eq!(inner.num_connected_clients(), 1);
     }
 
     const TEST_PROTOCOL_ID: u64 = 0x1122334455667788;

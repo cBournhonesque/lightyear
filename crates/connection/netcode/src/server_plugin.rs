@@ -427,6 +427,18 @@ impl NetcodeServerPlugin {
         }
     }
 
+    fn forget_link(
+        trigger: On<Remove<LinkOf>>,
+        links: Query<&LinkOf>,
+        mut servers: Query<&mut NetcodeServer>,
+    ) {
+        if let Ok(link_of) = links.get(trigger.entity)
+            && let Ok(mut server) = servers.get_mut(link_of.endpoint)
+        {
+            server.inner.forget_link(trigger.entity);
+        }
+    }
+
     /// Disconnect a single client when `Disconnect` is triggered on its `ClientOf` entity,
     /// using the same per-client steps as [`Self::stop`].
     fn disconnect(
@@ -536,6 +548,7 @@ impl Plugin for NetcodeServerPlugin {
         app.add_observer(Self::stop);
         app.add_observer(Self::disconnect);
         app.add_observer(Self::reset_on_stopped);
+        app.add_observer(Self::forget_link);
     }
 }
 
