@@ -13,7 +13,7 @@ use avian2d::dynamics::solver::xpbd::joints::{PrismaticJointSolverData, Revolute
 use avian2d::{
     collider_tree::{
         ColliderTree, ColliderTreeProxy, ColliderTreeProxyKey, ColliderTreeType, ColliderTrees,
-        MovedProxies, MovedProxyList,
+        MovedProxies, MovedProxyList, ProxyId,
     },
     collision::collider::{ColliderAabb, EnlargedAabb},
     data_structures::stable_vec::StableVec,
@@ -23,6 +23,7 @@ use avian2d::{
             apply_joint_graph_changes,
             constraint_graph::ConstraintGraph,
             islands::{BodyIslandNode, PhysicsIslands},
+            FlushContactStatusChangeQueue,
         },
     },
     prelude::*,
@@ -33,7 +34,7 @@ use avian3d::dynamics::solver::xpbd::joints::{PrismaticJointSolverData, Revolute
 use avian3d::{
     collider_tree::{
         ColliderTree, ColliderTreeProxy, ColliderTreeProxyKey, ColliderTreeType, ColliderTrees,
-        MovedProxies, MovedProxyList,
+        MovedProxies, MovedProxyList, ProxyId,
     },
     collision::collider::{ColliderAabb, EnlargedAabb},
     data_structures::stable_vec::StableVec,
@@ -43,6 +44,7 @@ use avian3d::{
             apply_joint_graph_changes,
             constraint_graph::ConstraintGraph,
             islands::{BodyIslandNode, PhysicsIslands},
+            FlushContactStatusChangeQueue,
         },
     },
     prelude::*,
@@ -59,6 +61,8 @@ use lightyear_prediction::prelude::{
 };
 use lightyear_replication::prelude::AppComponentExt;
 use obvhs::bvh2::Bvh2;
+
+mod collider_lifecycle;
 
 /// The persistent portion of one Avian collider tree.
 ///
@@ -223,6 +227,7 @@ pub(super) fn register_rollback(app: &mut App) {
         (
             restore_collider_broad_phase,
             restore_contact_status_changes,
+            collider_lifecycle::reconcile_collider_lifecycle,
             reregister_invalid_proxies,
             restore_colliding_entities_from_contact_graph,
         )
@@ -585,21 +590,18 @@ mod tests {
     }
 
     fn assert_collider_histories(app: &App, entity: Entity) {
-        assert!(
-            app.world()
-                .get::<PredictionHistory<ColliderTreeProxyKey>>(entity)
-                .is_some()
-        );
-        assert!(
-            app.world()
-                .get::<PredictionHistory<ColliderAabb>>(entity)
-                .is_some()
-        );
-        assert!(
-            app.world()
-                .get::<PredictionHistory<EnlargedAabb>>(entity)
-                .is_some()
-        );
+        assert!(app
+            .world()
+            .get::<PredictionHistory<ColliderTreeProxyKey>>(entity)
+            .is_some());
+        assert!(app
+            .world()
+            .get::<PredictionHistory<ColliderAabb>>(entity)
+            .is_some());
+        assert!(app
+            .world()
+            .get::<PredictionHistory<EnlargedAabb>>(entity)
+            .is_some());
     }
 
     #[test]
@@ -721,12 +723,11 @@ mod tests {
             .write_message(JointGraphChange::Added(joint));
 
         app.world_mut().run_schedule(PhysicsSchedule);
-        assert!(
-            app.world()
-                .resource::<PhysicsIslands>()
-                .joint_node(joint)
-                .is_some()
-        );
+        assert!(app
+            .world()
+            .resource::<PhysicsIslands>()
+            .joint_node(joint)
+            .is_some());
 
         app.world_mut()
             .resource_mut::<JointGraph>()
@@ -795,12 +796,11 @@ mod tests {
             app.world_mut()
                 .run_system_once(record_joint_changes_for_rollback)
                 .unwrap();
-            assert!(
-                app.world()
-                    .resource::<RollbackJointGraphChanges>()
-                    .0
-                    .is_empty()
-            );
+            assert!(app
+                .world()
+                .resource::<RollbackJointGraphChanges>()
+                .0
+                .is_empty());
 
             app.world_mut().run_schedule(PhysicsSchedule);
         }
@@ -960,16 +960,14 @@ mod tests {
         assert_collider_histories(&app, collider);
         #[cfg(feature = "xpbd_joints")]
         {
-            assert!(
-                app.world()
-                    .get::<PredictionHistory<RevoluteJointSolverData>>(joint)
-                    .is_some()
-            );
-            assert!(
-                app.world()
-                    .get::<PredictionHistory<PrismaticJointSolverData>>(joint)
-                    .is_some()
-            );
+            assert!(app
+                .world()
+                .get::<PredictionHistory<RevoluteJointSolverData>>(joint)
+                .is_some());
+            assert!(app
+                .world()
+                .get::<PredictionHistory<PrismaticJointSolverData>>(joint)
+                .is_some());
         }
     }
 
@@ -1272,20 +1270,17 @@ mod tests {
         app.world_mut().flush();
 
         assert_resource_history::<PhysicsIslands>(&app);
-        assert!(
-            app.world()
-                .get::<PredictionHistory<BodyIslandNode>>(body)
-                .is_some()
-        );
-        assert!(
-            app.world()
-                .get::<PredictionHistory<Sleeping>>(body)
-                .is_some()
-        );
-        assert!(
-            app.world()
-                .get::<PredictionHistory<SleepTimer>>(body)
-                .is_some()
-        );
+        assert!(app
+            .world()
+            .get::<PredictionHistory<BodyIslandNode>>(body)
+            .is_some());
+        assert!(app
+            .world()
+            .get::<PredictionHistory<Sleeping>>(body)
+            .is_some());
+        assert!(app
+            .world()
+            .get::<PredictionHistory<SleepTimer>>(body)
+            .is_some());
     }
 }

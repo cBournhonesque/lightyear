@@ -406,6 +406,7 @@ mod interpolation {
     use bevy_replicon::prelude::RuleFns;
     use bevy_replicon::shared::replication::deferred_entity::DeferredEntity;
     use bevy_replicon::shared::replication::registry::ctx::{RemoveCtx, WriteCtx};
+    use lightyear_core::frame_interpolation::FrameInterpolate;
     use lightyear_core::interpolation::Interpolated;
 
     /// Sender-side marker that materializes as [`Interpolated`] on the receiver.
@@ -482,6 +483,9 @@ mod interpolation {
     ) -> bevy_ecs::error::Result<()> {
         let _ = rule_fns.deserialize(ctx, message)?;
         entity.insert(Interpolated);
+        // The entity may have been predicted before. Remove frame interpolation, as it would
+        // otherwise override the interpolated value with the last predicted one.
+        entity.remove::<FrameInterpolate>();
         Ok(())
     }
 

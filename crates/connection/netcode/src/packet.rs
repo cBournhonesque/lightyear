@@ -560,8 +560,9 @@ impl Packet {
         let mut cursor = io::Cursor::new(buf);
         let prefix_byte = cursor.read_u8()?;
         let (sequence_len, pkt_kind) = Packet::get_prefix(prefix_byte);
-        if allowed_packets & (1 << pkt_kind) == 0 {
+        if pkt_kind >= 8 || allowed_packets & (1 << pkt_kind) == 0 {
             debug!("ignoring packet of type {}, not allowed", pkt_kind);
+            return Err(Error::InvalidType(pkt_kind).into());
         }
         if prefix_byte == Packet::REQUEST {
             // connection request packet: first byte should be 0x00
@@ -958,6 +959,60 @@ mod tests {
             assert!(matches!(
                 result,
                 Err(NetcodeError::Packet(Error::InvalidSequenceBytes(len))) if len == sequence_len
+            ));
+        }
+    }
+
+    #[test]
+    fn packet_type_not_allowed_is_rejected() {
+        let token = [0u8; ChallengeToken::SIZE];
+        let packet_key = generate_key();
+        let protocol_id = 0x1234_5678_9abc_def0;
+        let sequence = 0u64;
+
+        let packet = Packet::Challenge(ChallengePacket { sequence, token });
+
+        let mut buf = Writer::from([0; MAX_PKT_BUF_SIZE]);
+        let size = packet
+            .write(buf.as_mut(), sequence, &packet_key, protocol_id)
+            .unwrap();
+
+        let result = Packet::read(
+            recv_payload_from_bytes(buf.split_to(size)),
+            protocol_id,
+            0,
+            packet_key,
+            Some(&mut ReplayProtection::new()),
+            !(1 << Packet::CHALLENGE),
+        );
+
+        assert!(matches!(
+            result,
+            Err(NetcodeError::Packet(Error::InvalidType(Packet::CHALLENGE)))
+        ));
+    }
+
+    #[test]
+    fn packet_type_past_seven_is_rejected() {
+        let packet_key = generate_key();
+        let protocol_id = 0x1234_5678_9abc_def0;
+        for pkt_kind in 8..=15u8 {
+            let mut buf = Vec::new();
+            buf.push((1 << 4) | pkt_kind);
+            buf.resize(1 + 1 + MAC_BYTES, 0);
+
+            let result = Packet::read(
+                recv_payload_from_bytes(buf.into()),
+                protocol_id,
+                0,
+                packet_key,
+                Some(&mut ReplayProtection::new()),
+                0xff,
+            );
+
+            assert!(matches!(
+                result,
+                Err(NetcodeError::Packet(Error::InvalidType(kind))) if kind == pkt_kind
             ));
         }
     }

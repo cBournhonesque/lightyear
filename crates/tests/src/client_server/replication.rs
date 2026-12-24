@@ -1,13 +1,14 @@
 //! Check various replication scenarios between 2 peers only
 
 use crate::protocol::{
-    CompA, CompBundleA, CompBundleB, CompCustomInterp, CompCustomReplicateOnce, CompReplicateOnce,
+    CompA, CompBundleA, CompBundleB, CompCorr, CompCustomInterp, CompCustomReplicateOnce,
+    CompReplicateOnce,
 };
 use crate::stepper::*;
 use bevy::prelude::{Bundle, Entity, Name, With, World};
 use bevy_replicon::prelude::RepliconTick;
 use bevy_replicon::shared::server_entity_map::ServerEntityMap;
-use lightyear::prelude::{ConfirmedHistory, InterpolationTimeline};
+use lightyear::prelude::{ConfirmedHistory, FrameInterpolate, InterpolationTimeline};
 use lightyear_connection::client::{Disconnected, DisconnectedReason};
 use lightyear_connection::network_target::NetworkTarget;
 use lightyear_core::interpolation::Interpolated;
@@ -2791,6 +2792,73 @@ fn test_server_side_visibility_bits() {
             .is_none(),
         "Client 1 should NOT see entity_for_1 as Interpolated"
     );
+}
+
+/// An entity that the server switches from predicted to interpolated keeps following the server's
+/// updates, even though visual correction added [`FrameInterpolate`] to it while it was predicted.
+#[test]
+fn test_server_switch_to_interpolated_removes_frame_interpolate() {
+    let mut stepper = ClientServerStepper::from_config(StepperConfig::single());
+    let server_entity = stepper
+        .server_app
+        .world_mut()
+        .spawn((
+            Replicate::to_clients(NetworkTarget::All),
+            PredictionTarget::to_clients(NetworkTarget::All),
+            CompCorr(0.0),
+        ))
+        .id();
+    stepper.frame_step(10);
+    let client_entity = stepper.client_apps[0]
+        .world()
+        .resource::<ServerEntityMap>()
+        .to_client()
+        .get(&server_entity)
+        .copied()
+        .unwrap();
+
+    // The client doesn't predict these changes, so it rolls back and corrects the visual value.
+    for i in 1..=10 {
+        stepper
+            .server_app
+            .world_mut()
+            .entity_mut(server_entity)
+            .insert(CompCorr(i as f32));
+        stepper.frame_step(1);
+    }
+    let client = stepper.client_apps[0].world().entity(client_entity);
+    assert!(client.contains::<Predicted>());
+    assert!(client.contains::<FrameInterpolate>());
+
+    stepper
+        .server_app
+        .world_mut()
+        .entity_mut(server_entity)
+        .insert((
+            PredictionTarget::to_clients(NetworkTarget::None),
+            InterpolationTarget::to_clients(NetworkTarget::All),
+        ));
+    stepper.frame_step(10);
+    for i in 11..=40 {
+        stepper
+            .server_app
+            .world_mut()
+            .entity_mut(server_entity)
+            .insert(CompCorr(i as f32));
+        stepper.frame_step(1);
+    }
+    // Long enough for the remaining visual correction to decay.
+    stepper.frame_step(150);
+
+    let client = stepper.client_apps[0].world().entity(client_entity);
+    assert!(!client.contains::<Predicted>());
+    assert!(client.contains::<Interpolated>());
+    let value = client.get::<CompCorr>().unwrap().0;
+    assert!(
+        (value - 40.0).abs() < 0.1,
+        "the client has {value} but the server has 40"
+    );
+    assert!(!client.contains::<FrameInterpolate>());
 }
 
 /// A client that stops running while the server keeps replicating drains the whole backlog at once.

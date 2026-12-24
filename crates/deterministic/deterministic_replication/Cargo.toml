@@ -35,7 +35,7 @@ replication = []
 default = ["std", "client", "server"]
 
 [dependencies]
-lightyear_utils.workspace = true
+lightyear_utils = { workspace = true, features = ["bevy"] }
 lightyear_core.workspace = true
 lightyear_inputs.workspace = true
 lightyear_link.workspace = true
