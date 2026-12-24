@@ -17,6 +17,7 @@ use lightyear_core::prelude::{LocalTimeline, NetworkTimeline};
 use lightyear_core::tick::Tick;
 use lightyear_core::time::TickInstant;
 use lightyear_messages::MessageManager;
+use lightyear_replication::checkpoint::ReplicationCheckpointMap;
 use lightyear_replication::control::{ControlledBy, ControlledByRemote};
 use lightyear_replication::prelude::*;
 use lightyear_sync::prelude::{InputTimelineConfig, SyncConfig};
@@ -2858,4 +2859,52 @@ fn test_server_switch_to_interpolated_removes_frame_interpolate() {
         "the client has {value} but the server has 40"
     );
     assert!(!client.contains::<FrameInterpolate>());
+}
+
+/// A client that stops running while the server keeps replicating drains the whole backlog at once.
+/// That can evict the checkpoint mapping of the newest completed mutate tick, which must be
+/// recoverable rather than fatal.
+#[test]
+fn test_client_recovers_after_stall() {
+    let mut stepper = ClientServerStepper::from_config(StepperConfig::single());
+    let server_entity = stepper
+        .server_app
+        .world_mut()
+        .spawn((CompA(0.0), Replicate::to_clients(NetworkTarget::All)))
+        .id();
+    stepper.frame_step(10);
+    let client_entity = stepper.client_apps[0]
+        .world()
+        .resource::<ServerEntityMap>()
+        .to_client()
+        .get(&server_entity)
+        .copied()
+        .expect("entity was not replicated to the client");
+
+    // Only the server runs, so the messages pile up on the client's link. This is more than the 256
+    // checkpoint mappings that are retained, and shorter than the netcode timeout.
+    for i in 1..=270 {
+        stepper
+            .server_app
+            .world_mut()
+            .get_mut::<CompA>(server_entity)
+            .unwrap()
+            .0 = i as f32;
+        stepper.advance_time(stepper.frame_duration);
+        stepper.server_app.update();
+    }
+    let stall_end_tick = stepper.server_tick();
+
+    stepper.frame_step(10);
+
+    let world = stepper.client_apps[0].world();
+    assert_eq!(world.get::<CompA>(client_entity), Some(&CompA(270.0)));
+    let confirmed_tick = world
+        .resource::<ReplicationCheckpointMap>()
+        .last_confirmed_tick()
+        .expect("a completed checkpoint");
+    assert!(
+        confirmed_tick > stall_end_tick,
+        "checkpoint {confirmed_tick:?} did not advance past the stall at {stall_end_tick:?}"
+    );
 }
