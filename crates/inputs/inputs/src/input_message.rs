@@ -233,6 +233,9 @@ pub trait ActionStateSequence:
 
     /// Update the given input buffer with the data from this state sequence.
     ///
+    /// Ticks up to `last_remote_tick` never change once their input was received. A tick which an earlier
+    /// message skipped only repeats the input before it, so a late message still fills it in.
+    ///
     /// Returns the earliest tick where there is a mismatch between the existing buffer and the new data,
     /// or None if there was no mismatch
     fn update_buffer(
@@ -247,6 +250,7 @@ pub trait ActionStateSequence:
         let mut previous_predicted_input =
             last_remote_tick.and_then(|t| input_buffer.get(t)).cloned();
         let mut earliest_mismatch: Option<Tick> = None;
+        let mut earliest_filled: Option<Tick> = None;
         let start_tick = message_start_tick(end_tick, self.len());
         let mut latest_received_input = None;
 
@@ -296,6 +300,10 @@ pub trait ActionStateSequence:
                     // remove all existing inputs in the buffer that come after `tick`
                     input_buffer.clip_after(tick);
                     earliest_mismatch = Some(tick);
+                } else if let Some(input) = &latest_received_input
+                    && input_buffer.fill_held(tick, input)
+                {
+                    earliest_filled.get_or_insert(tick);
                 }
             }
         }
@@ -311,7 +319,8 @@ pub trait ActionStateSequence:
             input_buffer.last_remote_tick = Some(end_tick);
         }
         trace!("input buffer after update: {input_buffer:?}");
-        earliest_mismatch
+        // filled ticks are at or before `last_remote_tick`, mismatches are after it
+        earliest_filled.or(earliest_mismatch)
     }
 
     /// Build the state sequence (which will be sent over the network) from the input buffer

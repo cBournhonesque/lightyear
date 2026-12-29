@@ -657,7 +657,8 @@ fn detect_input_history_rewrite<S: ActionStateSequence>(
     for (delta, input) in states.get_snapshots_from_message(tick_duration).enumerate() {
         let tick = start_tick + lightyear_core::tick::Tick(delta as u32);
         incoming = input.resolve(incoming);
-        if tick <= last_remote_tick {
+        // a held tick was never received, so filling it in late rewrites nothing
+        if tick <= last_remote_tick && !input_buffer.is_held(tick) {
             // The server keeps very little input history after simulating a
             // tick, so ordinary redundant input packets can mention older
             // ticks that have already been popped from the buffer. Those
