@@ -206,6 +206,46 @@ fn test_send_message_server_to_single_host_client() {
     assert_eq!(&received_messages.0, &vec![(host_client, send_message)]);
 }
 
+/// Messages with an unknown ID do not delay the other messages sent to the host-client.
+#[test]
+fn test_unreadable_messages_do_not_block_host_client_messages() {
+    let mut stepper = ClientServerStepper::from_config(StepperConfig::host_server());
+    let host_client = stepper.host_client_entity.unwrap();
+    stepper.server_app.init_resource::<Buffer<StringMessage>>();
+    stepper
+        .server_app
+        .add_systems(Update, count_messages_observer::<StringMessage>);
+
+    let transport = stepper.host_client().get::<Transport>().unwrap();
+    for _ in 0..10 {
+        transport.send::<Channel1>(vec![0x3F].into()).unwrap();
+    }
+    let message = StringMessage("Hello".to_string());
+    let message_clone = message.clone();
+    let system_id = stepper
+        .server_app
+        .register_system(move |mut sender: MultiMessageSender| {
+            sender
+                .send::<_, Channel1>(&message_clone, [host_client])
+                .unwrap();
+        });
+    stepper
+        .server_app
+        .world_mut()
+        .run_system(system_id)
+        .unwrap();
+    stepper.frame_step(2);
+
+    assert_eq!(
+        &stepper
+            .server_app
+            .world()
+            .resource::<Buffer<StringMessage>>()
+            .0,
+        &vec![(host_client, message)]
+    );
+}
+
 #[derive(Resource)]
 struct TriggerBuffer<M>(Vec<(Entity, M, Entity)>);
 
