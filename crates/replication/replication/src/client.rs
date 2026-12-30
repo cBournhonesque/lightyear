@@ -1,4 +1,5 @@
 use bevy_app::prelude::*;
+use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::prelude::*;
 use bevy_state::prelude::*;
 
@@ -8,7 +9,7 @@ use bevy_replicon::prelude::*;
 use lightyear_connection::client::{Client, Connected};
 use lightyear_connection::host::HostClient;
 use lightyear_transport::plugin::TransportSystems;
-use lightyear_transport::prelude::Transport;
+use lightyear_transport::prelude::{ChannelReceive, Transport};
 
 #[cfg(any(feature = "prediction", feature = "interpolation"))]
 use crate::ReplicationSystems;
@@ -18,9 +19,9 @@ use crate::prelude::Replicated;
 use crate::receive::{Persistent, ReplicationReceiver};
 use crate::send::Replicate;
 use lightyear_messages::plugin::MessageSystems;
-use tracing::debug;
 #[cfg(any(feature = "prediction", feature = "interpolation"))]
 use tracing::error;
+use tracing::{debug, warn};
 
 /// Adds the replicon client-side backend bridge for lightyear.
 ///
@@ -45,7 +46,8 @@ impl Plugin for RepliconClientPlugin {
         // Packet bridge: replicon <-> lightyear transport
         app.add_systems(
             PreUpdate,
-            receive_client_packets.in_set(ClientSystems::ReceivePackets),
+            (receive_client_packets, warn_missing_replication_receiver)
+                .in_set(ClientSystems::ReceivePackets),
         );
         #[cfg(any(feature = "prediction", feature = "interpolation"))]
         app.add_systems(
@@ -157,6 +159,42 @@ fn receive_client_packets(
                     client_messages.insert_received(idx, message);
                 }
             }
+        }
+    }
+}
+
+/// Warn once per connection when a client without [`ReplicationReceiver`] receives replication packets.
+///
+/// `receive_client_packets` leaves these packets in the transport, where they are then read as
+/// ordinary messages.
+fn warn_missing_replication_receiver(
+    channel_map: Res<RepliconChannelMap>,
+    clients: Query<
+        (Entity, &Transport),
+        (
+            With<Connected>,
+            With<Client>,
+            Without<ReplicationReceiver>,
+            Without<HostClient>,
+        ),
+    >,
+    mut disconnected: RemovedComponents<Connected>,
+    mut warned: Local<EntityHashSet>,
+) {
+    for entity in disconnected.read() {
+        warned.remove(&entity);
+    }
+    for (entity, transport) in clients.iter() {
+        let has_packets = channel_map.server_channels.iter().any(|&(_, channel_id)| {
+            transport
+                .channel_receive(channel_id)
+                .is_some_and(ChannelReceive::has_message)
+        });
+        if has_packets && warned.insert(entity) {
+            warn!(
+                ?entity,
+                "client without `ReplicationReceiver` received replication packets, which will be read as ordinary messages: add this component to the client"
+            );
         }
     }
 }
