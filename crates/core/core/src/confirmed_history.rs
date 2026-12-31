@@ -16,6 +16,12 @@ pub(crate) enum ConfirmedHistoryState<C> {
     /// this tick, this entry will automatically resolve to that newer preceding
     /// state.
     SameAsPrecedent,
+    /// An authoritative state was received at this tick and was equal to the
+    /// closest preceding entry.
+    ///
+    /// If a late update changes the preceding state, this entry is first made
+    /// explicit so that it keeps the state that was received.
+    ReceivedSameAsPrecedent,
 }
 
 impl<C> ConfirmedHistoryState<C> {
@@ -23,12 +29,12 @@ impl<C> ConfirmedHistoryState<C> {
     fn explicit_state(&self) -> Option<&HistoryState<C>> {
         match self {
             Self::Explicit(state) => Some(state),
-            Self::SameAsPrecedent => None,
+            Self::SameAsPrecedent | Self::ReceivedSameAsPrecedent => None,
         }
     }
 
     fn is_same_as_precedent(&self) -> bool {
-        matches!(self, Self::SameAsPrecedent)
+        matches!(self, Self::SameAsPrecedent | Self::ReceivedSameAsPrecedent)
     }
 }
 
@@ -164,15 +170,42 @@ impl<C> ConfirmedHistory<C> {
                 .and_then(|(_, state)| state.explicit_state())
         })
     }
+}
 
+impl<C: Clone> ConfirmedHistory<C> {
+    /// Insert the entry for a state received at `tick`, without changing the
+    /// states received at later ticks.
     fn insert_raw(&mut self, tick: Tick, state: ConfirmedHistoryState<C>) {
         let pos = self
             .buffer
             .partition_point(|(buffer_tick, _)| *buffer_tick < tick);
         if pos < self.buffer.len() && self.buffer[pos].0 == tick {
+            // Replacing an unchanged entry with another one keeps the state.
+            if !(state.is_same_as_precedent() && self.buffer[pos].1.is_same_as_precedent()) {
+                self.materialize_next_received(pos + 1);
+            }
             self.buffer[pos] = (tick, state);
         } else {
+            if !state.is_same_as_precedent() {
+                self.materialize_next_received(pos);
+            }
             self.buffer.insert(pos, (tick, state));
+        }
+    }
+
+    /// Make the first received entry at or after index `start` explicit if it is
+    /// stored as unchanged. Later received entries then resolve to it.
+    ///
+    /// Entries from [`add_unchanged`](Self::add_unchanged) are skipped, they
+    /// follow the state inserted before them.
+    fn materialize_next_received(&mut self, start: usize) {
+        let next = (start..self.buffer.len())
+            .find(|&i| !matches!(self.buffer[i].1, ConfirmedHistoryState::SameAsPrecedent));
+        if let Some(index) = next
+            && self.buffer[index].1.is_same_as_precedent()
+            && let Some(state) = self.resolve_state_at_index(index).cloned()
+        {
+            self.buffer[index].1 = ConfirmedHistoryState::Explicit(state);
         }
     }
 
@@ -187,7 +220,9 @@ impl<C> ConfirmedHistory<C> {
     pub fn insert_present_explicit(&mut self, tick: Tick, value: C) {
         self.insert_explicit(tick, HistoryState::Updated(value));
     }
+}
 
+impl<C> ConfirmedHistory<C> {
     pub fn clear(&mut self) {
         self.buffer.clear();
     }
@@ -200,7 +235,7 @@ impl<C> ConfirmedHistory<C> {
     }
 }
 
-impl<C: PartialEq> ConfirmedHistory<C> {
+impl<C: PartialEq + Clone> ConfirmedHistory<C> {
     /// Insert an authoritative state while preserving tick order.
     ///
     /// If the state is equal to the effective authoritative state immediately
@@ -211,7 +246,7 @@ impl<C: PartialEq> ConfirmedHistory<C> {
             .get_state_before(tick)
             .is_some_and(|prev| prev == &state)
         {
-            ConfirmedHistoryState::SameAsPrecedent
+            ConfirmedHistoryState::ReceivedSameAsPrecedent
         } else {
             ConfirmedHistoryState::Explicit(state)
         };
@@ -227,7 +262,9 @@ impl<C: PartialEq> ConfirmedHistory<C> {
     pub fn insert_removed(&mut self, tick: Tick) {
         self.insert(tick, HistoryState::Removed);
     }
+}
 
+impl<C: PartialEq> ConfirmedHistory<C> {
     /// Insert an authoritative state assuming `tick` is not older than the
     /// current newest sample.
     ///
@@ -258,7 +295,7 @@ impl<C: PartialEq> ConfirmedHistory<C> {
             .get_state_before(tick)
             .is_some_and(|prev| prev == &state)
         {
-            ConfirmedHistoryState::SameAsPrecedent
+            ConfirmedHistoryState::ReceivedSameAsPrecedent
         } else {
             ConfirmedHistoryState::Explicit(state)
         };
@@ -287,7 +324,11 @@ impl<C> ConfirmedHistory<C> {
         if self.get_state_at(tick).is_some() || self.get_state_before(tick).is_none() {
             return false;
         }
-        self.insert_raw(tick, ConfirmedHistoryState::SameAsPrecedent);
+        let pos = self
+            .buffer
+            .partition_point(|(buffer_tick, _)| *buffer_tick < tick);
+        self.buffer
+            .insert(pos, (tick, ConfirmedHistoryState::SameAsPrecedent));
         true
     }
 
@@ -339,6 +380,7 @@ impl<C: Clone> ConfirmedHistory<C> {
             }
             Some((_, ConfirmedHistoryState::Explicit(HistoryState::Removed)))
             | Some((_, ConfirmedHistoryState::SameAsPrecedent))
+            | Some((_, ConfirmedHistoryState::ReceivedSameAsPrecedent))
             | None => None,
         };
         if let Some(state) = popped_state
@@ -469,6 +511,10 @@ mod tests {
         ConfirmedHistoryState::SameAsPrecedent
     }
 
+    fn received_same() -> ConfirmedHistoryState<TestValue> {
+        ConfirmedHistoryState::ReceivedSameAsPrecedent
+    }
+
     fn effective_value_at(history: &ConfirmedHistory<TestValue>, tick: Tick) -> Option<f32> {
         history.get_present(tick).map(|value| value.0)
     }
@@ -574,7 +620,7 @@ mod tests {
                 (Tick(1), explicit(1.0)),
                 (Tick(3), explicit(2.0)),
                 (Tick(7), same()),
-                (Tick(9), same()),
+                (Tick(9), received_same()),
             ])
         );
         assert_eq!(effective_value_at(&history, Tick(9)), Some(2.0));
@@ -615,7 +661,7 @@ mod tests {
             history.buffer_raw(),
             &VecDeque::from(vec![
                 (Tick(1), explicit(1.0)),
-                (Tick(2), same()),
+                (Tick(2), received_same()),
                 (Tick(3), explicit(2.0)),
                 (Tick(7), same()),
             ])
@@ -774,5 +820,89 @@ mod tests {
         );
         assert_eq!(effective_value_at(&history, Tick(6)), Some(4.0));
         assert_eq!(effective_value_at(&history, Tick(9)), Some(4.0));
+    }
+
+    #[test]
+    fn late_insert_keeps_received_values() {
+        let mut history = ConfirmedHistory::<TestValue>::default();
+        history.insert_present(Tick(10), TestValue(4.0));
+        history.insert_present(Tick(14), TestValue(4.0));
+        history.insert_present(Tick(18), TestValue(4.0));
+
+        history.insert_present(Tick(12), TestValue(9.0));
+        history.insert_removed(Tick(16));
+
+        assert_eq!(effective_value_at(&history, Tick(12)), Some(9.0));
+        assert_eq!(effective_value_at(&history, Tick(14)), Some(4.0));
+        assert_eq!(effective_value_at(&history, Tick(16)), None);
+        assert_eq!(effective_value_at(&history, Tick(18)), Some(4.0));
+    }
+
+    #[test]
+    fn late_explicit_insert_keeps_received_values() {
+        let mut history = ConfirmedHistory::<TestValue>::default();
+        history.insert_present(Tick(10), TestValue(4.0));
+        history.insert_present(Tick(14), TestValue(4.0));
+
+        history.insert_present_explicit(Tick(12), TestValue(9.0));
+
+        assert_eq!(effective_value_at(&history, Tick(14)), Some(4.0));
+    }
+
+    #[test]
+    fn late_insert_keeps_values_received_in_order() {
+        let mut history = ConfirmedHistory::<TestValue>::default();
+        history.insert_present(Tick(10), TestValue(4.0));
+        // SAFETY: tick 14 is newer than the newest tick.
+        unsafe { history.insert_present_assume_sorted(Tick(14), TestValue(4.0)) };
+
+        history.insert_present(Tick(12), TestValue(9.0));
+
+        assert_eq!(effective_value_at(&history, Tick(14)), Some(4.0));
+    }
+
+    #[test]
+    fn late_insert_of_same_value_keeps_entries_unchanged() {
+        let mut history = ConfirmedHistory::<TestValue>::default();
+        history.insert_present(Tick(10), TestValue(4.0));
+        history.insert_present(Tick(14), TestValue(4.0));
+
+        history.insert_present(Tick(12), TestValue(4.0));
+        history.insert_present(Tick(12), TestValue(4.0));
+
+        assert_eq!(
+            history.buffer_raw(),
+            &VecDeque::from(vec![
+                (Tick(10), explicit(4.0)),
+                (Tick(12), received_same()),
+                (Tick(14), received_same()),
+            ])
+        );
+    }
+
+    #[test]
+    fn late_insert_updates_unchanged_ticks_but_not_received_values() {
+        let mut history = ConfirmedHistory::<TestValue>::default();
+        history.insert_present(Tick(10), TestValue(4.0));
+        assert!(history.add_unchanged(Tick(14)));
+        history.insert_present(Tick(18), TestValue(4.0));
+
+        history.insert_present(Tick(12), TestValue(9.0));
+
+        assert_eq!(effective_value_at(&history, Tick(14)), Some(9.0));
+        assert_eq!(effective_value_at(&history, Tick(18)), Some(4.0));
+    }
+
+    #[test]
+    fn replacing_a_state_keeps_later_received_values() {
+        let mut history = ConfirmedHistory::<TestValue>::default();
+        history.insert_present(Tick(10), TestValue(4.0));
+        history.insert_present(Tick(14), TestValue(9.0));
+        history.insert_present(Tick(18), TestValue(9.0));
+
+        history.insert_present(Tick(14), TestValue(4.0));
+
+        assert_eq!(effective_value_at(&history, Tick(14)), Some(4.0));
+        assert_eq!(effective_value_at(&history, Tick(18)), Some(9.0));
     }
 }
