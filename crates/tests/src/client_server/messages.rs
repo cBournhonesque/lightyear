@@ -80,6 +80,49 @@ fn test_send_messages() {
     );
 }
 
+/// Messages with an unknown ID do not delay the other messages of the peer, on any channel, and a
+/// frame that reads many of them logs a single error.
+#[cfg(feature = "std")]
+#[test]
+fn test_unreadable_messages_do_not_block_other_messages() {
+    use super::connection::disconnection_log_tests::{
+        use_single_threaded_schedules, with_lightyear_error_capture,
+    };
+
+    with_lightyear_error_capture(|capture| {
+        let mut stepper = ClientServerStepper::from_config(StepperConfig::single());
+        use_single_threaded_schedules(&mut stepper);
+        stepper.server_app.init_resource::<Buffer<StringMessage>>();
+        stepper
+            .server_app
+            .add_systems(Update, count_messages_observer::<StringMessage>);
+
+        let transport = stepper.client(0).get::<Transport>().unwrap();
+        for _ in 0..10 {
+            transport.send::<Channel1>(vec![0x3F].into()).unwrap();
+            transport.send::<Channel2>(vec![0x3F].into()).unwrap();
+        }
+        let message = StringMessage("Hello".to_string());
+        let mut client = stepper.client_mut(0);
+        let mut sender = client.get_mut::<MessageSender<StringMessage>>().unwrap();
+        sender.send::<Channel1>(message.clone());
+        sender.send::<Channel2>(message.clone());
+        capture.clear();
+        stepper.frame_step(1);
+
+        let client_of = stepper.client_of_entities[0];
+        assert_eq!(
+            &stepper
+                .server_app
+                .world()
+                .resource::<Buffer<StringMessage>>()
+                .0,
+            &vec![(client_of, message.clone()), (client_of, message)]
+        );
+        assert_eq!(capture.count(), 1);
+    });
+}
+
 #[derive(Resource)]
 struct TriggerBuffer<M>(Vec<(Entity, M)>);
 

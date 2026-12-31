@@ -627,13 +627,15 @@ impl MessagePlugin {
                     shared: replicon.shared_recv_map(is_client && host_client.is_none()),
                     local: &message_manager.entity_mapper.remote_to_local,
                 };
+                // Log one error per connection and per frame: a peer can send many unreadable messages.
+                let mut error_count = 0usize;
+                let mut first_error = None;
                 // TODO: we can run this in parallel using rayon!
                 if let Some(host_client) = host_client.as_mut() {
                     // Host-client messages already carry their channel kind, so they do not need
                     // to pass through a transport send channel.
                     let buffered = core::mem::take(&mut host_client.buffer);
-                    let mut buffered = buffered.into_iter();
-                    while let Some((bytes, channel_type_id, tick)) = buffered.next() {
+                    for (bytes, channel_type_id, tick) in buffered {
                         let channel_kind = ChannelKind(channel_type_id);
                         trace!("Received local message bytes from server on host-client {entity:?} on channel {channel_kind:?}");
                         let target_timeline = channel_registry
@@ -655,13 +657,12 @@ impl MessagePlugin {
                             &commands,
                             remote_peer_id.0,
                         ) {
-                            host_client.buffer.extend(buffered);
-                            error!("Error receiving messages: {error:?}");
-                            break;
+                            error_count += 1;
+                            first_error.get_or_insert(error);
                         }
                     }
                 } else {
-                    transport.channel_receives_mut().try_for_each(|channel_receive| {
+                    transport.channel_receives_mut().for_each(|channel_receive| {
                             let channel_kind = channel_receive.channel_kind();
                             let channel_name = channel_registry.get_name_from_kind(&channel_kind);
                             while let Some((tick, bytes, message_id)) =
@@ -670,7 +671,7 @@ impl MessagePlugin {
                                 let target_timeline = channel_registry
                                     .settings(channel_kind)
                                     .and_then(|settings| settings.timeline);
-                                Self::receive_message_bytes(
+                                if let Err(error) = Self::receive_message_bytes(
                                     bytes,
                                     &registry,
                                     &timeline_registry,
@@ -684,12 +685,15 @@ impl MessagePlugin {
                                     &view,
                                     &commands,
                                     remote_peer_id.0,
-                                )?;
+                                ) {
+                                    error_count += 1;
+                                    first_error.get_or_insert(error);
+                                }
                             }
-                            Ok::<_, MessageError>(())
-                        })
-                        .inspect_err(|e| error!("Error receiving messages: {e:?}"))
-                        .ok();
+                        });
+                }
+                if let Some(error) = first_error {
+                    error!(error_count, "Error receiving messages: {error:?}");
                 }
             },
         )
