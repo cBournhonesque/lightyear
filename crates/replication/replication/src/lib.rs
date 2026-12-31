@@ -185,6 +185,8 @@ pub enum ReplicationSystems {
     // PostUpdate
     /// Flush the messages buffered in the Link to the io
     Send,
+    /// Align diff-receiver base cursors with the retained floor of `ConfirmedHistory`.
+    PruneDiffHistory,
 }
 
 /// Plugin that registers sender-side marker components (`PredictedSend`,
