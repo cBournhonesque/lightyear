@@ -219,11 +219,6 @@ impl ChannelReceive {
     pub fn read_message(&mut self) -> Option<(Tick, Bytes, Option<MessageId>)> {
         self.state.read_message()
     }
-
-    /// Returns whether [`Self::read_message`] would return a message.
-    pub fn has_message(&self) -> bool {
-        self.state.has_message()
-    }
 }
 
 impl RecvState {
@@ -397,17 +392,6 @@ impl RecvState {
                 *pending += 1;
                 Some((tick, bytes, Some(message_id)))
             }
-        }
-    }
-
-    fn has_message(&self) -> bool {
-        match self {
-            Self::UnreliableUnordered { ready } => !ready.is_empty(),
-            Self::UnreliableSequenced { ready, .. } | Self::ReliableSequenced { ready, .. } => {
-                ready.is_some()
-            }
-            Self::ReliableUnordered { ready, .. } => !ready.is_empty(),
-            Self::ReliableOrdered { pending, ready, .. } => ready.contains_key(pending),
         }
     }
 }

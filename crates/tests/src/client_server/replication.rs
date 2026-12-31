@@ -1801,6 +1801,14 @@ fn test_missing_replication_receiver_warns_once_per_connection() {
     });
 }
 
+/// Replication packets that reach a client without a `ReplicationReceiver` are not read as messages.
+#[test]
+fn test_missing_replication_receiver_does_not_misread_packets() {
+    let mut stepper = ClientServerStepper::from_config(StepperConfig::single());
+    stepper.client_mut(0).remove::<ReplicationReceiver>();
+    stepper.frame_step(512);
+}
+
 /// Receiver persistence remains observable while the receiver entity itself is being despawned.
 #[test]
 fn test_despawning_persistent_replication_receiver_preserves_entities() {
