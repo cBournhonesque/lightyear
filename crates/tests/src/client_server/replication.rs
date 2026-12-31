@@ -1792,10 +1792,18 @@ fn test_missing_replication_receiver_warns_once_per_connection() {
         stepper.frame_step(10);
         assert_eq!(capture.0.load(Ordering::Relaxed), 1);
 
-        stepper
-            .client_mut(0)
-            .remove::<Connected>()
-            .insert(Connected);
+        stepper.client_mut(0).remove::<Connected>();
+        stepper.frame_step(10);
+        assert_eq!(
+            capture.0.load(Ordering::Relaxed),
+            1,
+            "a client that is not connected should not warn"
+        );
+
+        // The server stops sending, so the next warning comes from the packets kept until now.
+        stepper.client_of_mut(0).remove::<ConnectedClient>();
+        stepper.frame_step(10);
+        stepper.client_mut(0).insert(Connected);
         stepper.frame_step(10);
         assert_eq!(capture.0.load(Ordering::Relaxed), 2);
     });

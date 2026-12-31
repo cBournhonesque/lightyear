@@ -147,11 +147,17 @@ fn sync_client_state(
 ///
 /// Reads from server_channels (Updates, Mutations) on each transport.
 ///
-/// The packets of a client without [`ReplicationReceiver`] are dropped, with one warning per connection.
+/// The packets of a connected client without [`ReplicationReceiver`] are dropped, with one warning per connection.
 fn receive_client_packets(
     channel_map: Res<RepliconChannelMap>,
     mut client_messages: ResMut<ClientMessages>,
-    mut transports: Query<(Entity, &mut Transport, Has<ReplicationReceiver>), With<Client>>,
+    mut transports: Query<
+        (Entity, &mut Transport, Has<ReplicationReceiver>),
+        (
+            With<Client>,
+            Or<(With<ReplicationReceiver>, With<Connected>)>,
+        ),
+    >,
     mut disconnected: RemovedComponents<Connected>,
     mut warned: Local<EntityHashSet>,
 ) {
