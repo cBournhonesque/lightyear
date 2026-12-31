@@ -111,6 +111,10 @@ pub enum PredictionSystems {
     /// Update the client's predicted history; runs after each physics step in the FixedUpdate Schedule
     UpdateHistory,
 
+    // PostUpdate Sets
+    /// Prune confirmed histories on predicted entities to the rollback horizon.
+    PruneHistory,
+
     /// General set encompassing all other system sets
     All,
 }
@@ -157,7 +161,7 @@ pub fn add_non_networked_rollback_systems<C: Component<Mutability = Mutable> + C
     // inside rollback replay.
     app.add_systems(
         PostUpdate,
-        prune_confirmed_history::<C>.in_set(PredictionSystems::All),
+        prune_confirmed_history::<C>.in_set(PredictionSystems::PruneHistory),
     );
 }
 
@@ -215,7 +219,7 @@ pub(crate) fn add_prediction_systems<C: SyncComponent>(app: &mut App) {
     // inside rollback replay.
     app.add_systems(
         PostUpdate,
-        prune_confirmed_history::<C>.in_set(PredictionSystems::All),
+        prune_confirmed_history::<C>.in_set(PredictionSystems::PruneHistory),
     );
 }
 
@@ -303,6 +307,12 @@ impl Plugin for PredictionPlugin {
         );
 
         // PostUpdate
+        app.configure_sets(
+            PostUpdate,
+            PredictionSystems::PruneHistory
+                .in_set(PredictionSystems::All)
+                .before(ReplicationSystems::PruneDiffHistory),
+        );
         app.configure_sets(PostUpdate, PredictionSystems::All.run_if(should_run));
 
         // Timeline switch between predicted and interpolated (client-local).
