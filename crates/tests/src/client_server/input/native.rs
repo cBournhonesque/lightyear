@@ -707,3 +707,59 @@ fn test_input_custom_rebroadcast() {
 //         }
 //     );
 // }
+
+/// The first rebroadcast input for a remote entity adds its `InputBuffer` and `ActionState` through
+/// `Commands`. If replication despawns that entity in the same `PreUpdate`, before the commands are
+/// applied, the client should ignore the input instead of panicking.
+#[test]
+fn test_first_rebroadcast_input_for_entity_despawned_in_same_frame() {
+    let mut stepper = ClientServerStepper::from_config(StepperConfig::with_netcode_clients(2));
+
+    // SETUP - Create an entity controlled by client 0, predicted by all clients
+    let server_entity = stepper
+        .server_app
+        .world_mut()
+        .spawn((
+            Replicate::to_clients(NetworkTarget::All),
+            PredictionTarget::to_clients(NetworkTarget::All),
+            ActionState::<MyInput>::default(),
+        ))
+        .id();
+    stepper.frame_step_server_first(1);
+
+    let client_entity = |stepper: &ClientServerStepper, client_id: usize| {
+        stepper.client_apps[client_id]
+            .world()
+            .resource::<ServerEntityMap>()
+            .to_client()
+            .get(&server_entity)
+            .copied()
+            .expect("entity was not replicated to client")
+    };
+    let client0_predicted = client_entity(&stepper, 0);
+    let client1_predicted = client_entity(&stepper, 1);
+
+    // TEST
+    // Client 0 starts sending inputs, and the server despawns the entity right away, so client 1
+    // receives the first rebroadcast input together with the despawn.
+    stepper.client_apps[0]
+        .world_mut()
+        .entity_mut(client0_predicted)
+        .insert(InputMarker::<MyInput>::default());
+    assert!(
+        stepper.client_apps[1]
+            .world()
+            .get::<NativeBuffer<MyInput>>(client1_predicted)
+            .is_none(),
+        "client 1 should not have received any input for the entity yet"
+    );
+    stepper.server_app.world_mut().despawn(server_entity);
+    stepper.frame_step(6);
+
+    assert!(
+        stepper.client_apps[1]
+            .world()
+            .get_entity(client1_predicted)
+            .is_err()
+    );
+}
