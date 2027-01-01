@@ -1,4 +1,4 @@
-use crate::protocol::CompRepliconDiff;
+use crate::protocol::{CompFull, CompRepliconDiff};
 use crate::stepper::*;
 use bevy::prelude::*;
 use bevy_replicon::bytes::Bytes;
@@ -7,6 +7,7 @@ use bevy_replicon::prelude::{EntityDiffExt, RepliconPlugins, RepliconTick, RuleF
 use bevy_replicon::shared::replication::diff::diff_index::DiffIndex;
 use bevy_replicon::shared::replication::registry::ReplicationRegistry;
 use bevy_replicon::shared::replication::registry::test_fns::TestFnsEntityExt;
+use bevy_replicon::shared::replication::storage::ReplicationStorage;
 use bevy_replicon::shared::server_entity_map::ServerEntityMap;
 use lightyear::prelude::{
     InterpolationMarkerPlugin, InterpolationPlugin, InterpolationRegistrationExt,
@@ -15,9 +16,10 @@ use lightyear::prelude::{
 use lightyear_connection::network_target::NetworkTarget;
 use lightyear_core::prelude::{ConfirmedHistory, HistoryState, Interpolated};
 use lightyear_prediction::Predicted;
-use lightyear_prediction::manager::PredictionManager;
+use lightyear_prediction::manager::{PredictionManager, StateRollbackMetadata};
 use lightyear_prediction::plugin::{PredictionMarkerPlugin, PredictionPlugin};
 use lightyear_replication::checkpoint::ReplicationCheckpointMap;
+use lightyear_replication::diff_history::HistoryDiffReceiver;
 use lightyear_replication::prelude::{
     AppComponentExt, InterpolationTarget, PredictionTarget, Replicate,
 };
@@ -331,5 +333,168 @@ fn diff_interpolation_materializes_older_diff_after_newer_diff_arrives_first() {
             .get_state_at(lightyear_core::prelude::Tick(5))
             .and_then(HistoryState::value),
         Some(&CompRepliconDiff(5))
+    );
+}
+
+/// Verifies that `prune_confirmed_history::<C>` is explicitly ordered before
+/// `prune_history_diff_receiver::<C>` within `PostUpdate` (with no schedule
+/// ambiguity between them), so the receiver's retained base tick tracks the
+/// post-prune floor of `ConfirmedHistory`.
+#[test]
+fn diff_prediction_prunes_confirmed_history_before_diff_receiver_in_post_update() {
+    let (mut app, _) = setup_prediction_receive_app();
+
+    let (confirmed_key, confirmed_pos, diff_key, diff_pos, conflicts) = app
+        .world_mut()
+        .schedule_scope(PostUpdate, |world, schedule| {
+            schedule.initialize(world).unwrap();
+
+            let mut confirmed = None;
+            let mut diff = None;
+            for (pos, (key, system)) in schedule.systems().unwrap().enumerate() {
+                let name = system.name();
+                if name.contains("prune_confirmed_history") && name.contains("CompRepliconDiff") {
+                    confirmed = Some((key, pos));
+                } else if name.contains("prune_history_diff_receiver")
+                    && name.contains("CompRepliconDiff")
+                {
+                    diff = Some((key, pos));
+                }
+            }
+            let (confirmed_key, confirmed_pos) = confirmed
+                .expect("prune_confirmed_history::<CompRepliconDiff> must be in PostUpdate");
+            let (diff_key, diff_pos) = diff
+                .expect("prune_history_diff_receiver::<CompRepliconDiff> must be in PostUpdate");
+
+            let conflicts: Vec<_> = schedule
+                .graph()
+                .conflicting_systems()
+                .iter()
+                .filter(|(a, b, _)| {
+                    (*a == confirmed_key && *b == diff_key)
+                        || (*a == diff_key && *b == confirmed_key)
+                })
+                .map(|(a, b, _)| (*a, *b))
+                .collect();
+
+            (confirmed_key, confirmed_pos, diff_key, diff_pos, conflicts)
+        });
+
+    assert!(
+        conflicts.is_empty(),
+        "prune_confirmed_history ({confirmed_key:?}) and prune_history_diff_receiver ({diff_key:?}) must be explicitly ordered in PostUpdate"
+    );
+    assert!(
+        confirmed_pos < diff_pos,
+        "prune_confirmed_history (pos {confirmed_pos}) must run before prune_history_diff_receiver (pos {diff_pos}) in PostUpdate"
+    );
+}
+
+/// Regression test for #1862: a predicted diff component that stays unchanged
+/// past the rollback horizon must still materialize its first subsequent diff
+/// without leaving pending diffs that stall state rollback checks.
+#[test]
+fn diff_prediction_applies_diff_and_rolls_back_after_idle_history_pruning() {
+    let mut stepper = ClientServerStepper::from_config(StepperConfig::single());
+    stepper
+        .client_app()
+        .world_mut()
+        .resource_mut::<PredictionManager>()
+        .rollback_policy
+        .max_rollback_ticks = 4;
+
+    let server_entity = stepper
+        .server_app
+        .world_mut()
+        .spawn((
+            Replicate::to_clients(NetworkTarget::All),
+            PredictionTarget::to_clients(NetworkTarget::All),
+            CompRepliconDiff(0),
+            CompFull(0.0),
+        ))
+        .id();
+    stepper
+        .server_app
+        .world_mut()
+        .entity_mut(server_entity)
+        .apply_diff::<CompRepliconDiff>(0)
+        .unwrap();
+
+    stepper.frame_step_server_first(1);
+    let client_entity = client_entity(&stepper, server_entity);
+    let initial_floor = stepper
+        .client_app()
+        .world()
+        .entity(client_entity)
+        .get::<ConfirmedHistory<CompRepliconDiff>>()
+        .and_then(|history| history.get_nth_tick(0))
+        .expect("initial snapshot should be recorded in ConfirmedHistory");
+
+    // Keep CompRepliconDiff unchanged longer than max_rollback_ticks while
+    // another predicted component keeps updating every frame, advancing the
+    // ConfirmedHistory floor on each PostUpdate.
+    for step in 1..=12 {
+        stepper
+            .server_app
+            .world_mut()
+            .entity_mut(server_entity)
+            .get_mut::<CompFull>()
+            .unwrap()
+            .0 = step as f32;
+        stepper.frame_step_server_first(1);
+    }
+
+    let pruned_floor = stepper
+        .client_app()
+        .world()
+        .entity(client_entity)
+        .get::<ConfirmedHistory<CompRepliconDiff>>()
+        .and_then(|history| history.get_nth_tick(0))
+        .expect("ConfirmedHistory should retain the pruned floor value");
+    assert!(
+        pruned_floor > initial_floor,
+        "expected ConfirmedHistory floor ({pruned_floor:?}) to advance past initial tick ({initial_floor:?})"
+    );
+
+    // Send the first diff after the idle window alongside a conflicting
+    // CompFull update that should trigger a state rollback.
+    {
+        let mut entity = stepper.server_app.world_mut().entity_mut(server_entity);
+        entity.apply_diff::<CompRepliconDiff>(1).unwrap();
+        entity.get_mut::<CompFull>().unwrap().0 = 999.0;
+    }
+    stepper.frame_step_server_first(2);
+
+    let world = stepper.client_app().world();
+    let receiver = world
+        .resource::<ReplicationStorage>()
+        .get::<HistoryDiffReceiver<CompRepliconDiff>>(client_entity)
+        .expect("predicted diff entity should have a HistoryDiffReceiver");
+    assert!(
+        !receiver.has_pending_diffs(),
+        "diff after idle history pruning must not stay pending"
+    );
+
+    let history = world
+        .entity(client_entity)
+        .get::<ConfirmedHistory<CompRepliconDiff>>()
+        .unwrap();
+    let (diff_tick, diff_value) = history
+        .newest_present()
+        .expect("materialized diff should be present in ConfirmedHistory");
+    assert_eq!(diff_value.0, 1);
+
+    assert_eq!(
+        world.entity(client_entity).get::<CompFull>(),
+        Some(&CompFull(999.0)),
+        "state rollback should correct CompFull instead of stalling on a pending diff"
+    );
+    let last_processed = world
+        .resource::<StateRollbackMetadata>()
+        .last_processed_confirmed_tick()
+        .expect("rollback checks should have processed checkpoints");
+    assert!(
+        last_processed >= diff_tick,
+        "rollback watermark ({last_processed:?}) should advance to at least diff tick ({diff_tick:?})"
     );
 }

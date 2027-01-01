@@ -22,7 +22,7 @@ fn test_disconnection() {
 }
 
 #[cfg(feature = "std")]
-mod disconnection_log_tests {
+pub(super) mod disconnection_log_tests {
     use crate::stepper::*;
     use alloc::sync::Arc;
     use bevy::ecs::schedule::{Schedules, SingleThreadedExecutor};
@@ -35,16 +35,16 @@ mod disconnection_log_tests {
     use tracing_subscriber::{Layer, prelude::*};
 
     #[derive(Clone, Default)]
-    struct LightyearErrorCapture {
+    pub(crate) struct LightyearErrorCapture {
         count: Arc<AtomicUsize>,
     }
 
     impl LightyearErrorCapture {
-        fn clear(&self) {
+        pub(crate) fn clear(&self) {
             self.count.store(0, Ordering::Relaxed);
         }
 
-        fn count(&self) -> usize {
+        pub(crate) fn count(&self) -> usize {
             self.count.load(Ordering::Relaxed)
         }
     }
@@ -59,14 +59,14 @@ mod disconnection_log_tests {
         }
     }
 
-    fn with_lightyear_error_capture(f: impl FnOnce(&LightyearErrorCapture)) {
+    pub(crate) fn with_lightyear_error_capture(f: impl FnOnce(&LightyearErrorCapture)) {
         let capture = LightyearErrorCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
         let dispatch = tracing::Dispatch::new(subscriber);
         tracing::dispatcher::with_default(&dispatch, || f(&capture));
     }
 
-    fn use_single_threaded_schedules(stepper: &mut ClientServerStepper) {
+    pub(crate) fn use_single_threaded_schedules(stepper: &mut ClientServerStepper) {
         for app in core::iter::once(&mut stepper.server_app).chain(stepper.client_apps.iter_mut()) {
             for (_, schedule) in app.world_mut().resource_mut::<Schedules>().iter_mut() {
                 schedule.set_executor(SingleThreadedExecutor::new());

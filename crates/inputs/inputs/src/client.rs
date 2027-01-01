@@ -1154,7 +1154,8 @@ fn receive_remote_player_input_messages_from_receiver<S: ActionStateSequence>(
                 if let Some(last) = input_buffer.get_last() {
                     S::from_snapshot(S::State::as_mut(&mut action_state), last);
                 }
-                commands.entity(entity).insert((input_buffer, action_state));
+                // The entity might be despawned by replication before this command is applied.
+                commands.entity(entity).try_insert((input_buffer, action_state));
             };
         }
     });
