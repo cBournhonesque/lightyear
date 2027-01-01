@@ -149,16 +149,22 @@ impl RemoteTimeline {
 
             // we have received the packet now, so the remote must already be at RTT/2 ahead
             let network_delay = TickDelta::from_duration(ping_manager.rtt() / 2, tick_duration);
-            let new_estimate = TickInstant::from(remote_tick) + network_delay;
+            let packet_time = TickInstant::from(remote_tick);
+            let new_estimate = packet_time + network_delay;
             let ideal_estimate = self.now();
 
             let raw_offset = new_estimate - ideal_estimate;
             let old_offset = self.offset;
 
-            // Packets drained together share a local timestamp. Earlier ticks in the
-            // batch are stale by the time we observe the newest one. Keep the EMA's
-            // combined weight, but apply it to the newest sample only.
-            if let Some(start) = self.frame_start_offset {
+            // A clamped frame may only see stale packets, with the backlog
+            // arriving in later frames. The server has already reached the
+            // packet tick. Allow one tick of sampling jitter, then catch up
+            // without letting an inflated RTT alone trigger a jump.
+            if let Some(start) = self.frame_start_offset
+                && (packet_time - (ideal_estimate + start)).to_f32() <= 1.0
+            {
+                // Packets drained together share a timestamp. Apply their
+                // combined EMA weight to the newest sample only.
                 let alpha = self.ema_alpha(ping_manager.jitter().as_millis() as f32);
                 self.frame_weight += (1.0 - self.frame_weight) * alpha;
                 self.offset = start + (raw_offset - start) * self.frame_weight;
@@ -313,13 +319,17 @@ mod tests {
         })
     }
 
-    #[test]
-    fn remote_estimate_after_a_frame_stall() {
-        let mut remote = remote_after_handshake();
+    fn high_jitter_ping() -> PingManager {
         let mut ping = PingManager::default();
         ping.rtt_estimator_ewma.final_stats.rtt = Duration::from_millis(80);
         ping.rtt_estimator_ewma.final_stats.jitter = Duration::from_millis(20);
+        ping
+    }
 
+    #[test]
+    fn remote_estimate_after_a_frame_stall() {
+        let mut remote = remote_after_handshake();
+        let ping = high_jitter_ping();
         remote.update(Tick(100), &ping, TICK_DURATION);
         remote.finish_frame();
 
@@ -344,6 +354,39 @@ mod tests {
         remote.update(Tick(267), &ping, TICK_DURATION);
         let error = (TickInstant::lit("266.2792") - remote.current_estimate()).to_f32();
         assert!(error.abs() < 0.001, "remote clock off by {error} ticks");
+    }
+
+    #[test]
+    fn backlog_arrives_after_the_clamped_frame() {
+        let ping = high_jitter_ping();
+        // Both sparse delivery and a packet for every queued tick.
+        for stride in [16, 1] {
+            let mut remote = remote_after_handshake();
+            remote.update(Tick(152), &ping, TICK_DURATION);
+            remote.finish_frame();
+
+            // Only pre-stall packets are ready when the render clock catches up.
+            let max_delta = Duration::from_millis(250);
+            remote.advance(Duration::from_millis(5500), TICK_DURATION, max_delta);
+            remote.update(Tick(154), &ping, TICK_DURATION);
+            remote.finish_frame();
+
+            // The receive queue releases the backlog across two ordinary frames.
+            for (first, last) in [(155, 284), (285, 320)] {
+                remote.advance(TICK_DURATION, TICK_DURATION, max_delta);
+                for tick in (first..last).step_by(stride).chain([last]) {
+                    remote.update(Tick(tick), &ping, TICK_DURATION);
+                }
+                remote.finish_frame();
+            }
+            let error = (TickInstant::lit("321.2") - remote.current_estimate()).to_f32();
+            assert!(error.abs() < 0.001, "remote clock off by {error} ticks");
+
+            // Resume smoothing small corrections immediately.
+            remote.update(Tick(321), &ping, TICK_DURATION);
+            let error = (TickInstant::lit("321.22") - remote.current_estimate()).to_f32();
+            assert!(error.abs() < 0.001, "remote clock off by {error} ticks");
+        }
     }
 
     #[test]
