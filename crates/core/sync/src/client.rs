@@ -9,6 +9,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::prelude::IntoScheduleConfigs;
 use lightyear_connection::client::Client;
 use lightyear_core::prelude::TimelineSystems;
+use lightyear_transport::plugin::TransportSystems;
 
 // When a Client is created; we want to add a PredictedTimeline? InterpolatedTimeline?
 //  or should we let the user do it?
@@ -64,9 +65,11 @@ impl Plugin for ClientPlugin {
         app.add_observer(remote::update_remote_timeline);
         app.add_systems(
             PreUpdate,
-            remote::advance_remote_timeline.in_set(TimelineSystems::Advance),
+            remote::advance_remote_timeline
+                .in_set(TimelineSystems::Advance)
+                .before(TransportSystems::Receive),
         );
-        app.add_systems(Last, remote::reset_received_packet_remote_timeline);
+        app.add_systems(Last, remote::finish_remote_timeline_frame);
     }
 }
 

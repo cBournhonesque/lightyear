@@ -3,7 +3,7 @@ use crate::timeline::sync::SyncTargetTimeline;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::prelude::*;
 use bevy_reflect::Reflect;
-use bevy_time::{Real, Time};
+use bevy_time::{Real, Time, Virtual};
 use core::time::Duration;
 use lightyear_connection::client::Connected;
 use lightyear_core::prelude::Rollback;
@@ -25,8 +25,10 @@ pub struct RemoteTimelineConfig;
 /// synchronize game state between peers in a networked environment.
 #[derive(Debug, Reflect)]
 pub struct RemoteEstimate {
-    /// Returns true if we have received a packet from the remote peer this frame
-    received_packet: bool,
+    /// Offset before this frame. None until the first sample after a connection or stall.
+    frame_start_offset: Option<TickDelta>,
+    /// Total EMA weight of the packets accepted this frame.
+    frame_weight: f32,
     /// Most recent tick received from the Server
     last_received_tick: Option<Tick>,
     /// Our estimate of the offset of the remote timeline compared with our estimate
@@ -44,20 +46,18 @@ pub struct RemoteEstimate {
     max_ema_alpha: f32,
     /// Number of handshake pings to be received before we start computing the offset
     handshake_pings: u32,
-    /// Indicator for whether this is the first estimate or not
-    first_estimate: bool,
 }
 
 impl Default for RemoteEstimate {
     fn default() -> Self {
         Self {
-            received_packet: false,
+            frame_start_offset: None,
+            frame_weight: 0.0,
             last_received_tick: None,
             offset: TickDelta::from(0),
             min_ema_alpha: 0.02,
             max_ema_alpha: 0.10,
             handshake_pings: 3,
-            first_estimate: true,
         }
     }
 }
@@ -91,7 +91,23 @@ impl RemoteTimeline {
         self.context.last_received_tick
     }
 
-    // TODO: maybe include remote overstep?
+    fn advance(&mut self, delta: Duration, tick_duration: Duration, max_delta: Duration) {
+        self.apply_duration(delta, tick_duration);
+        // The render timestamp can catch up after we already drained the backlog.
+        // Don't extrapolate a pre-stall offset through that jump and count it twice.
+        // Keep the tick watermark so late packets still cannot rewind the clock.
+        if delta > max_delta {
+            self.frame_start_offset = None;
+        }
+    }
+
+    fn finish_frame(&mut self) {
+        if self.received_packet() {
+            self.frame_start_offset = Some(self.offset);
+            self.frame_weight = 0.0;
+        }
+    }
+
     /// Updates the local estimate after receiving a packet from the remote peer.
     ///
     /// This method uses the received tick and network latency information to
@@ -104,8 +120,7 @@ impl RemoteTimeline {
     ///
     /// # Note
     ///
-    /// This method will only update the estimate if the received tick is newer than
-    /// the previously received tick.
+    /// Ignore packets older than the latest accepted tick.
     pub(crate) fn update(
         &mut self,
         remote_tick: Tick,
@@ -130,8 +145,6 @@ impl RemoteTimeline {
             .last_received_tick
             .is_none_or(|previous_tick| remote_tick >= previous_tick)
         {
-            // only update if the remote tick is newer than the last received tick
-            self.context.received_packet = true;
             self.context.last_received_tick = Some(remote_tick);
 
             // we have received the packet now, so the remote must already be at RTT/2 ahead
@@ -142,17 +155,16 @@ impl RemoteTimeline {
             let raw_offset = new_estimate - ideal_estimate;
             let old_offset = self.offset;
 
-            // for the first time, don't apply smoothing
-            if self.context.first_estimate {
-                self.offset = raw_offset;
-                self.context.first_estimate = false;
+            // Packets drained together share a local timestamp. Earlier ticks in the
+            // batch are stale by the time we observe the newest one. Keep the EMA's
+            // combined weight, but apply it to the newest sample only.
+            if let Some(start) = self.frame_start_offset {
+                let alpha = self.ema_alpha(ping_manager.jitter().as_millis() as f32);
+                self.frame_weight += (1.0 - self.frame_weight) * alpha;
+                self.offset = start + (raw_offset - start) * self.frame_weight;
             } else {
-                // the smoothing depends on the amount of jitter
-                let jitter_ms = ping_manager.jitter().as_millis() as f32;
-                let alpha = self.ema_alpha(jitter_ms);
-                let smoothed_offset = self.offset * (1.0 - alpha) + raw_offset * alpha;
-                trace!(?new_estimate, ?ideal_estimate, old_offset = ?self.offset, new_offset = ?smoothed_offset, ?jitter_ms, ?alpha, "Update RemoteTimeline offset");
-                self.offset = smoothed_offset;
+                self.frame_weight = 1.0;
+                self.offset = raw_offset;
             }
             trace!(
                 target: "lightyear_debug::sync",
@@ -168,6 +180,7 @@ impl RemoteTimeline {
                 new_estimate = ?new_estimate,
                 ideal_estimate = ?ideal_estimate,
                 raw_offset = ?raw_offset,
+                frame_weight = self.frame_weight,
                 old_offset = ?old_offset,
                 new_offset = ?self.offset,
                 "remote timeline estimate updated"
@@ -181,9 +194,9 @@ impl RemoteTimeline {
         mut query: Query<&mut RemoteTimeline>,
     ) {
         if let Ok(mut timeline) = query.get_mut(trigger.entity) {
-            timeline.received_packet = false;
+            timeline.frame_start_offset = None;
+            timeline.frame_weight = 0.0;
             timeline.offset = TickDelta::from(0);
-            timeline.first_estimate = true;
             timeline.last_received_tick = None;
         }
     }
@@ -192,8 +205,8 @@ impl RemoteTimeline {
     ///
     /// The alpha value is determined as follows:
     /// - If jitter is 1ms or lower, alpha is 0.1.
-    /// - If jitter is 5ms or higher, alpha is 0.03.
-    /// - Between 1ms and 5ms jitter, alpha decreases linearly from 0.1 to 0.03.
+    /// - If jitter is 10ms or higher, alpha is 0.02.
+    /// - Between 1ms and 10ms jitter, alpha decreases linearly from 0.1 to 0.02.
     ///
     /// # Arguments
     ///
@@ -250,7 +263,8 @@ pub(crate) fn update_remote_timeline(
 
 /// Advance our estimate of the remote timeline based on the real time
 pub(crate) fn advance_remote_timeline(
-    fixed_time: Res<Time<Real>>,
+    real_time: Res<Time<Real>>,
+    virtual_time: Res<Time<Virtual>>,
     tick_duration: Res<TickDuration>,
     rollback: Option<Res<Rollback>>,
     mut query: Query<&mut RemoteTimeline, With<Linked>>,
@@ -258,19 +272,15 @@ pub(crate) fn advance_remote_timeline(
     if rollback.is_some() {
         return;
     }
-    let delta = fixed_time.delta();
-    query.iter_mut().for_each(|mut t| {
-        t.apply_duration(delta, tick_duration.0);
-    })
+    for mut timeline in &mut query {
+        timeline.advance(real_time.delta(), tick_duration.0, virtual_time.max_delta());
+    }
 }
 
-/// Reset the bool that tracks if we received a packet this frame
-pub(crate) fn reset_received_packet_remote_timeline(
-    mut query: Query<&mut RemoteTimeline, With<Linked>>,
-) {
-    query.iter_mut().for_each(|mut t| {
-        t.context.received_packet = false;
-    });
+pub(crate) fn finish_remote_timeline_frame(mut query: Query<&mut RemoteTimeline, With<Linked>>) {
+    for mut timeline in &mut query {
+        timeline.finish_frame();
+    }
 }
 
 impl SyncTargetTimeline for RemoteTimeline {
@@ -283,6 +293,74 @@ impl SyncTargetTimeline for RemoteTimeline {
     }
 
     fn received_packet(&self) -> bool {
-        self.received_packet
+        self.frame_weight > 0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TICK_DURATION: Duration = Duration::from_nanos(33_333_333);
+
+    fn remote_after_handshake() -> RemoteTimeline {
+        RemoteTimeline(Timeline {
+            context: RemoteEstimate {
+                handshake_pings: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn remote_estimate_after_a_frame_stall() {
+        let mut remote = remote_after_handshake();
+        let mut ping = PingManager::default();
+        ping.rtt_estimator_ewma.final_stats.rtt = Duration::from_millis(80);
+        ping.rtt_estimator_ewma.final_stats.jitter = Duration::from_millis(20);
+
+        remote.update(Tick(100), &ping, TICK_DURATION);
+        remote.finish_frame();
+
+        // Drain 5.5 seconds of queued packets at one timestamp, even when
+        // the application allows the full delta without clamping.
+        remote.advance(Duration::from_millis(5500), TICK_DURATION, Duration::MAX);
+        for tick in 101..=265 {
+            remote.update(Tick(tick), &ping, TICK_DURATION);
+        }
+        remote.update(Tick(264), &ping, TICK_DURATION); // reordered
+        // Tick 265 plus half the RTT (1.2 ticks).
+        let error = (TickInstant::lit("266.2") - remote.current_estimate()).to_f32();
+        assert!(error.abs() < 0.001, "remote clock off by {error} ticks");
+
+        // A normal frame still smooths a one-tick correction at 2%.
+        remote.finish_frame();
+        remote.update(Tick(266), &ping, TICK_DURATION);
+        let error = (TickInstant::lit("266.22") - remote.current_estimate()).to_f32();
+        assert!(error.abs() < 0.001, "remote clock off by {error} ticks");
+
+        // With two samples, apply 1 - 0.98² to the newest two-tick correction.
+        remote.update(Tick(267), &ping, TICK_DURATION);
+        let error = (TickInstant::lit("266.2792") - remote.current_estimate()).to_f32();
+        assert!(error.abs() < 0.001, "remote clock off by {error} ticks");
+    }
+
+    #[test]
+    fn delayed_render_time_does_not_advance_the_estimate_twice() {
+        let mut remote = remote_after_handshake();
+        let ping = PingManager::default();
+        remote.update(Tick(500), &ping, TICK_DURATION);
+        remote.finish_frame();
+
+        // The clock catches up after the packets. No new sample arrives until the next frame.
+        remote.advance(
+            Duration::from_secs(5),
+            TICK_DURATION,
+            Duration::from_millis(250),
+        );
+        remote.finish_frame();
+        remote.update(Tick(501), &ping, TICK_DURATION);
+        assert_eq!(remote.current_estimate(), TickInstant::from(Tick(501)));
     }
 }
