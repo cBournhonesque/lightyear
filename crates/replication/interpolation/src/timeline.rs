@@ -80,12 +80,29 @@ impl TimelineConfig for InterpolationConfig {
     type Timeline = InterpolationTimeline;
 }
 
-#[derive(Default, Debug, Reflect)]
+#[derive(Debug, Reflect)]
 pub struct InterpolationContext {
     pub(crate) remote_send_interval: Duration,
     sync: SyncContext,
     relative_speed: f32,
     is_synced: bool,
+    // Keep nominal pacing separate from the sync controller's small corrections.
+    server_rate: f32,
+    // Remaining excess presentation time to absorb without replaying old ticks.
+    lead: TickDelta,
+}
+
+impl Default for InterpolationContext {
+    fn default() -> Self {
+        Self {
+            remote_send_interval: Duration::ZERO,
+            sync: SyncContext::default(),
+            relative_speed: 1.0,
+            is_synced: false,
+            server_rate: 1.0,
+            lead: TickDelta::zero(),
+        }
+    }
 }
 
 /// Application-global presentation timeline used to sample interpolation histories.
@@ -96,6 +113,25 @@ pub struct InterpolationContext {
 pub struct InterpolationTimeline(Timeline<InterpolationConfig>);
 
 impl InterpolationTimeline {
+    fn advance(&mut self, delta: TickDelta) {
+        if !self.lead.is_positive() {
+            self.apply_delta(delta);
+            return;
+        }
+
+        // Keep moving at least a quarter of the paced speed while the
+        // server catches up. Preserve any fractional remainder.
+        let correction = delta * 0.75;
+        if (self.lead - correction).is_positive() {
+            self.lead = self.lead - correction;
+            self.apply_delta(delta - correction);
+        } else {
+            let advance = delta - self.lead;
+            self.lead = TickDelta::zero();
+            self.apply_delta(advance);
+        }
+    }
+
     /// Returns whether the presentation timeline has synchronized to a remote source.
     pub fn is_synced(&self) -> bool {
         self.context.is_synced
@@ -215,6 +251,13 @@ impl TimelineSync for InterpolationTimeline {
     }
 
     fn resync(&mut self, now: TickInstant, sync_objective: TickInstant) -> i32 {
+        // Replaying an already presented interval can duplicate visual effects.
+        // Spend a backward correction on future advancement instead.
+        if self.is_synced && (now - sync_objective).is_positive() {
+            self.lead = now - sync_objective;
+            return 0;
+        }
+        self.lead = TickDelta::zero();
         let target = sync_objective;
         let tick_delta = (target - now).to_i32();
         trace!(?tick_delta, "Resync Interpolation timeline!");
@@ -239,10 +282,12 @@ impl TimelineSync for InterpolationTimeline {
     }
 
     fn reset(&mut self) {
-        self.sync = SyncContext::default();
-        self.is_synced = false;
-        self.relative_speed = 1.0;
-        self.now = Default::default();
+        // A topology refresh does not invalidate the advertised send interval.
+        self.context = InterpolationContext {
+            remote_send_interval: self.remote_send_interval,
+            ..Default::default()
+        };
+        self.now = TickInstant::zero();
     }
 }
 
@@ -328,6 +373,16 @@ impl TimelinePlugin {
             return;
         }
         let before = timeline.now();
+        // A fresh objective supersedes the remaining correction (e.g. on recovery).
+        if timeline.lead.is_positive() {
+            let target = timeline.sync_objective(remote, config, ping_manager, tick_duration);
+            let remaining = before - target;
+            timeline.lead = if remaining.is_positive() {
+                remaining
+            } else {
+                TickDelta::zero()
+            };
+        }
         let tick_delta = timeline.sync(before, remote, config, ping_manager, tick_duration);
         trace!(
             target: "lightyear_debug::sync",
@@ -371,6 +426,7 @@ impl TimelinePlugin {
                 let Ok((remote, ping_manager)) = remotes.get(*client) else {
                     return;
                 };
+                timeline.server_rate = remote.simulation_rate();
                 Self::sync_with_remote(
                     *client,
                     &mut timeline,
@@ -442,9 +498,9 @@ impl TimelinePlugin {
         // timeline synchronization controller.
         let new_delta = delta
             .div_f32(time.relative_speed())
-            .mul_f32(timeline.relative_speed());
+            .mul_f32(timeline.relative_speed() * timeline.server_rate);
         trace!("Interpolation timeline advance by {new_delta:?}");
-        timeline.apply_duration(new_delta, tick_duration.0);
+        timeline.advance(TickDelta::from_duration(new_delta, tick_duration.0));
     }
 }
 
@@ -496,6 +552,37 @@ mod tests {
 
         app.update();
         assert_eq!(app.world().resource::<SyncedParamRuns>().0, 1);
+    }
+
+    #[test]
+    fn backward_resync_slows_presentation_without_freezing_or_replaying_ticks() {
+        let mut timeline = InterpolationTimeline::default();
+        let mut remote = RemoteTimeline::default();
+        let mut config = InterpolationConfig::default().with_min_delay(Duration::ZERO);
+        config.sync.handshake_pings = 0;
+        config.sync.jitter_margin = 0.0;
+        config.sync.max_error_margin = 3.0;
+        let ping = PingManager::default();
+        let dt = Duration::from_millis(10);
+        // Initial sync may move in either direction.
+        timeline.set_now(TickInstant::lit("110"));
+        remote.set_now(TickInstant::lit("100"));
+        timeline.sync(timeline.now(), &remote, &config, &ping, dt);
+        assert_eq!(timeline.now(), remote.now());
+
+        remote.set_now(TickInstant::lit("95.5"));
+        timeline.sync(timeline.now(), &remote, &config, &ping, dt);
+        assert_eq!(timeline.now(), TickInstant::lit("100"));
+        timeline.advance(TickDelta::from(4));
+        assert_eq!(timeline.now(), TickInstant::lit("101"));
+        timeline.advance(TickDelta::from(3));
+        assert_eq!(timeline.now(), TickInstant::lit("102.5"));
+        timeline.advance(TickDelta::from(1));
+        assert_eq!(timeline.now(), TickInstant::lit("103.5"));
+
+        remote.set_now(TickInstant::lit("120"));
+        timeline.sync(timeline.now(), &remote, &config, &ping, dt);
+        assert_eq!(timeline.now(), remote.now());
     }
 
     #[test]

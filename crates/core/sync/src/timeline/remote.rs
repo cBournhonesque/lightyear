@@ -3,9 +3,10 @@ use crate::timeline::sync::SyncTargetTimeline;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::prelude::*;
 use bevy_reflect::Reflect;
-use bevy_time::{Real, Time};
+use bevy_time::{Real, Time, Virtual};
 use core::time::Duration;
 use lightyear_connection::client::Connected;
+use lightyear_connection::network_topology::{NetworkTopology, NetworkingMetadata};
 use lightyear_core::prelude::Rollback;
 use lightyear_core::tick::{Tick, TickDuration};
 use lightyear_core::time::{TickDelta, TickInstant};
@@ -34,6 +35,8 @@ pub struct RemoteEstimate {
     ///
     /// We don't touch the remote estimate directly but only modify the offset.
     offset: TickDelta,
+    /// Tick progression relative to wall time on a conventional server link.
+    simulation_rate: f32,
     /// Exponential smoothing factor for our estimate of the remote time
     /// Smaller values mean more smoothing but less responsiveness (works well in high-jitter situations)
     /// Bigger values means less smoothing and more responsiveness (works well in low-jitter situations)
@@ -54,6 +57,7 @@ impl Default for RemoteEstimate {
             received_packet: false,
             last_received_tick: None,
             offset: TickDelta::from(0),
+            simulation_rate: 1.0,
             min_ema_alpha: 0.02,
             max_ema_alpha: 0.10,
             handshake_pings: 3,
@@ -72,6 +76,45 @@ impl TimelineConfig for RemoteTimelineConfig {
 }
 
 impl RemoteTimeline {
+    /// Current server simulation seconds per wall second.
+    pub fn simulation_rate(&self) -> f32 {
+        self.simulation_rate
+    }
+
+    fn advance_estimate(&mut self, delta: Duration, tick_duration: Duration) {
+        self.apply_duration(delta.mul_f32(self.simulation_rate), tick_duration);
+    }
+
+    fn apply_server_rate(
+        &mut self,
+        rate: f32,
+        rtt: Duration,
+        tick_duration: Duration,
+        clamped: bool,
+    ) {
+        let previous = self.simulation_rate;
+        self.simulation_rate = rate;
+        // A blocked client stops sending pings. The latest rate can predate a
+        // server slowdown, so anchor to the newest tick on the clamped frame.
+        if !clamped && previous == 1.0 && rate == 1.0 {
+            return;
+        }
+        // Entering or leaving a slowdown invalidates the old phase estimate.
+        // During a slowdown keep filtering small errors, but don't spend seconds
+        // correcting a backlog or a missed rate change at the reduced packet rate.
+        if let Some(tick) = self.last_received_tick {
+            let transit = TickDelta::from_duration(rtt / 2, tick_duration) * rate;
+            let sample = TickInstant::from(tick) + transit;
+            if clamped
+                || previous == 1.0
+                || rate == 1.0
+                || (sample - self.current_estimate()).to_f32().abs() > 1.0
+            {
+                self.offset = sample - self.now();
+            }
+        }
+    }
+
     /// Returns the most recent tick received from the remote peer.
     ///
     /// # Returns
@@ -135,7 +178,8 @@ impl RemoteTimeline {
             self.context.last_received_tick = Some(remote_tick);
 
             // we have received the packet now, so the remote must already be at RTT/2 ahead
-            let network_delay = TickDelta::from_duration(ping_manager.rtt() / 2, tick_duration);
+            let network_delay = TickDelta::from_duration(ping_manager.rtt() / 2, tick_duration)
+                * self.simulation_rate;
             let new_estimate = TickInstant::from(remote_tick) + network_delay;
             let ideal_estimate = self.now();
 
@@ -181,6 +225,7 @@ impl RemoteTimeline {
         mut query: Query<&mut RemoteTimeline>,
     ) {
         if let Ok(mut timeline) = query.get_mut(trigger.entity) {
+            timeline.simulation_rate = 1.0;
             timeline.received_packet = false;
             timeline.offset = TickDelta::from(0);
             timeline.first_estimate = true;
@@ -222,6 +267,27 @@ impl RemoteTimeline {
     }
 }
 
+/// Process the newest accepted pong after transport has drained the frame.
+pub(crate) fn apply_server_rate(
+    metadata: Res<NetworkingMetadata>,
+    real: Res<Time<Real>>,
+    virtual_time: Res<Time<Virtual>>,
+    tick_duration: Res<TickDuration>,
+    mut links: Query<(&mut RemoteTimeline, &PingManager)>,
+) {
+    if let NetworkTopology::Client(entity) = metadata.mode
+        && let Ok((mut timeline, ping)) = links.get_mut(entity)
+        && timeline.received_packet()
+    {
+        timeline.apply_server_rate(
+            ping.simulation_rate,
+            ping.rtt(),
+            tick_duration.0,
+            real.delta() > virtual_time.max_delta(),
+        );
+    }
+}
+
 // TODO: instead of a trigger, should this be after MessageReceivedSet?
 /// Update the timeline in FixedUpdate based on the Pings received
 /// Should we use this only in FixedUpdate::First? because we need the tick in FixedUpdate to be correct for the timeline
@@ -260,7 +326,7 @@ pub(crate) fn advance_remote_timeline(
     }
     let delta = fixed_time.delta();
     query.iter_mut().for_each(|mut t| {
-        t.apply_duration(delta, tick_duration.0);
+        t.advance_estimate(delta, tick_duration.0);
     })
 }
 
@@ -284,5 +350,58 @@ impl SyncTargetTimeline for RemoteTimeline {
 
     fn received_packet(&self) -> bool {
         self.received_packet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_clock_tracks_sustained_slowdown_and_recovery() {
+        let dt = Duration::from_nanos(33_333_333);
+        let mut remote = RemoteTimeline(Timeline {
+            context: RemoteEstimate {
+                handshake_pings: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut ping = PingManager::default();
+        ping.rtt_estimator_ewma.final_stats.rtt = Duration::from_millis(80);
+        ping.rtt_estimator_ewma.final_stats.jitter = Duration::from_millis(20);
+        remote.update(Tick(100), &ping, dt);
+        // A 30 Hz server completes only one tick per four nominal intervals.
+        // The first packet arrives before the next pong reports the new rate.
+        remote.advance_estimate(dt * 4, dt);
+        remote.update(Tick(101), &ping, dt);
+        for tick in 102..=153 {
+            remote.advance_estimate(dt * 4, dt);
+            remote.update(Tick(tick), &ping, dt);
+            remote.apply_server_rate(0.25, ping.rtt(), dt, false);
+            let lead = (remote.current_estimate() - TickInstant::from(Tick(tick))).to_f32();
+            assert!((lead - 0.3).abs() < 0.001, "lead at {tick} was {lead}");
+        }
+        remote.advance_estimate(dt, dt);
+        remote.update(Tick(154), &ping, dt);
+        remote.apply_server_rate(1.0, ping.rtt(), dt, false);
+        remote.advance_estimate(dt, dt);
+        assert!(
+            (remote.current_estimate() - TickInstant::lit("156.2"))
+                .to_f32()
+                .abs()
+                < 0.001
+        );
+
+        // A client stall can span a second slowdown with no new ping exchange.
+        remote.advance_estimate(dt * 69, dt);
+        remote.update(Tick(170), &ping, dt);
+        remote.apply_server_rate(1.0, ping.rtt(), dt, true);
+        assert!(
+            (remote.current_estimate() - TickInstant::lit("171.2"))
+                .to_f32()
+                .abs()
+                < 0.001
+        );
     }
 }

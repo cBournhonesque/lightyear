@@ -53,6 +53,7 @@ pub struct PingManager {
     pub pongs_recv: u32,
     /// The number of Ping/Pong latency samples used by the estimator.
     latency_samples_recv: u32,
+    pub(crate) simulation_rate: f32,
 }
 
 impl Default for PingManager {
@@ -67,6 +68,7 @@ impl Default for PingManager {
             pings_sent: 0,
             pongs_recv: 0,
             latency_samples_recv: 0,
+            simulation_rate: 1.0,
         }
     }
 }
@@ -81,6 +83,7 @@ impl PingManager {
         self.pings_sent = 0;
         self.pongs_recv = 0;
         self.latency_samples_recv = 0;
+        self.simulation_rate = 1.0;
     }
 }
 
@@ -88,16 +91,7 @@ impl PingManager {
     pub fn new(config: PingConfig) -> Self {
         Self {
             config,
-            // pings
-            ping_timer: Stopwatch::new(),
-            ping_store: PingStore::new(),
-            most_recent_received_ping: None,
-            pongs_to_send: vec![],
-            // sync
-            rtt_estimator_ewma: RttEstimatorEwma::default(),
-            pings_sent: 0,
-            pongs_recv: 0,
-            latency_samples_recv: 0,
+            ..Self::default()
         }
     }
 
@@ -166,6 +160,7 @@ impl PingManager {
         {
             // compute round-trip delay via NTP algorithm: https://en.wikipedia.org/wiki/Network_Time_Protocol
             self.most_recent_received_ping = Some(pong.ping_id);
+            self.simulation_rate = pong.simulation_rate;
 
             // round-trip-delay
             let rtt = received_time.saturating_duration_since(ping_sent_time);
@@ -210,6 +205,7 @@ impl PingManager {
             Pong {
                 ping_id: ping.id,
                 frame_time: Default::default(),
+                simulation_rate: 1.0,
             },
             now,
         ))
@@ -217,5 +213,34 @@ impl PingManager {
 
     pub(crate) fn drain_pending_pongs(&mut self) -> impl Iterator<Item = (Pong, Instant)> + '_ {
         self.pongs_to_send.drain(..)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightyear_serde::{ToBytes, reader::Reader, writer::Writer};
+
+    #[test]
+    fn only_newer_pongs_change_the_rate_and_reconnect_clears_it() {
+        let mut manager = PingManager::default();
+        let now = Instant::now();
+        let first = manager.ping_store.push_new(now);
+        let second = manager.ping_store.push_new(now);
+        for (id, rate) in [(second, 0.25), (first, 1.0)] {
+            let pong = Pong {
+                ping_id: id,
+                frame_time: Default::default(),
+                simulation_rate: rate,
+            };
+            let mut writer = Writer::with_capacity(pong.bytes_len());
+            pong.to_bytes(&mut writer).unwrap();
+            assert_eq!(writer.len(), pong.bytes_len());
+            let pong = Pong::from_bytes(&mut Reader::from(writer.take_written())).unwrap();
+            manager.process_pong(&pong, now, Duration::from_millis(10));
+            assert!((manager.simulation_rate - 0.25).abs() < 0.002);
+        }
+        manager.reset();
+        assert_eq!(manager.simulation_rate, 1.0);
     }
 }
