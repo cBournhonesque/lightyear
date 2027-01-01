@@ -298,6 +298,10 @@ fn propagate_rooms_when_removed(
     mut commands: Commands,
 ) {
     if let Ok(like) = replicate_like.get(trigger.entity) {
+        // The member is being despawned: there is no override to record.
+        if trigger.trigger().new_archetype.is_none() {
+            return;
+        }
         if rooms.get(like.root).is_ok() {
             commands.entity(trigger.entity).insert(RoomsOverridden);
         } else {
@@ -367,6 +371,10 @@ fn reinherit_rooms_on_override_removed(
     rooms: Query<&Rooms>,
     mut commands: Commands,
 ) {
+    // The member is being despawned: there is nothing to re-inherit.
+    if trigger.trigger().new_archetype.is_none() {
+        return;
+    }
     let Ok(like) = replicate_like.get(trigger.entity) else {
         return;
     };
@@ -603,6 +611,33 @@ mod tests {
         sync(&mut app);
         assert_eq!(rooms_of(&app, child), None);
         assert!(is_overridden(&app, child));
+    }
+
+    /// Removal observers also run on despawn, and must not queue inserts on the
+    /// entity that is going away.
+    #[test]
+    fn member_can_be_despawned_while_root_has_rooms() {
+        let mut app = rooms_hierarchy_app();
+        let root = app
+            .world_mut()
+            .spawn((Replicate::manual(vec![]), Rooms::single(RoomId(0))))
+            .id();
+        let inherited = app.world_mut().spawn(ChildOf(root)).id();
+        let overridden = app
+            .world_mut()
+            .spawn((ChildOf(root), Rooms::single(RoomId(1))))
+            .id();
+        sync(&mut app);
+        assert_eq!(rooms_of(&app, inherited), Some(Rooms::single(RoomId(0))));
+        assert!(!is_overridden(&app, inherited));
+        assert!(is_overridden(&app, overridden));
+
+        for member in [inherited, overridden] {
+            app.world_mut().despawn(member);
+            sync(&mut app);
+            assert!(app.world().get_entity(member).is_err());
+        }
+        assert_eq!(rooms_of(&app, root), Some(Rooms::single(RoomId(0))));
     }
 
     #[test]

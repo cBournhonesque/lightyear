@@ -173,7 +173,7 @@ fn mark_client_caught_up_if_no_gated_on_connect(
         );
         commands
             .entity(client)
-            .insert(ServerCatchUpMetadata::new(Tick(0)));
+            .try_insert(ServerCatchUpMetadata::new(Tick(0)));
         return;
     }
     let needs_catchup = if has_revealed_catchup_state {
@@ -194,7 +194,7 @@ fn mark_client_caught_up_if_no_gated_on_connect(
     );
     commands
         .entity(client)
-        .insert((HasCaughtUp, ServerCatchUpMetadata::not_required()));
+        .try_insert((HasCaughtUp, ServerCatchUpMetadata::not_required()));
 }
 
 fn mark_server_has_revealed_catchup_state(

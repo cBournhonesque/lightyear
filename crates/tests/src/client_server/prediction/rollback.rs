@@ -19,7 +19,7 @@ use lightyear::prediction::predicted_history::PredictionHistory;
 use lightyear::prelude::input::native::ActionState;
 use lightyear_connection::prelude::NetworkTarget;
 use lightyear_core::id::PeerId;
-use lightyear_core::prelude::{ConfirmedHistory, HistoryState, LocalTimeline, Tick};
+use lightyear_core::prelude::{ConfirmedHistory, HistoryState, LocalTimeline, Rollback, Tick};
 use lightyear_prediction::despawn::{PredictionDespawnCommandsExt, PredictionDisable};
 use lightyear_prediction::manager::{LastConfirmedInput, RollbackMode, StateRollbackMetadata};
 use lightyear_prediction::prelude::*;
@@ -1770,6 +1770,26 @@ fn test_disable_rollback() {
             .0,
         3.0
     );
+}
+
+/// Test that an entity excluded from rollbacks can be despawned by a system that runs while the
+/// ticks are replayed.
+#[test]
+fn test_disable_rollback_entity_despawned_during_rollback() {
+    let (mut stepper, _) = setup();
+    let excluded = stepper.client_app().world_mut().spawn(DisableRollback).id();
+    stepper.frame_step(5);
+
+    stepper.client_app().add_systems(
+        FixedUpdate,
+        (move |mut commands: Commands| commands.entity(excluded).try_despawn())
+            .run_if(resource_exists::<Rollback>),
+    );
+    let rollback_tick = stepper.client_tick(0) - 3;
+    trigger_state_rollback(&mut stepper, rollback_tick);
+    stepper.frame_step(1);
+
+    assert!(stepper.client_app().world().get_entity(excluded).is_err());
 }
 
 /// Test that:

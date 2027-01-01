@@ -1336,7 +1336,10 @@ pub(crate) fn run_rollback(world: &mut World) {
 
     // Remove the DisabledDuringRollback component on all entities that have it
     disabled_entities.into_iter().for_each(|entity| {
-        world.entity_mut(entity).remove::<DisabledDuringRollback>();
+        // The entity might have been despawned while replaying the ticks.
+        if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.remove::<DisabledDuringRollback>();
+        }
     });
 
     // Restore the fixed time resource.

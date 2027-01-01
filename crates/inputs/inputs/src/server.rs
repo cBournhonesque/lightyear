@@ -391,7 +391,7 @@ fn receive_input_message<S: ActionStateSequence>(
             #[cfg(feature = "interpolation")]
             if let Some(interpolation_delay) = message.interpolation_delay {
                 // update the interpolation delay estimate for the client
-                commands.entity(client_entity).insert(interpolation_delay);
+                commands.entity(client_entity).try_insert(interpolation_delay);
             }
 
             #[cfg(feature = "prediction")]
@@ -618,7 +618,8 @@ fn receive_input_message<S: ActionStateSequence>(
                             input_buffer = %buffer,
                             "server inserted input buffer"
                         );
-                        commands.entity(entity).insert((
+                        // The entity might be despawned before this command is applied.
+                        commands.entity(entity).try_insert((
                             buffer,
                             S::State::base_value()
                         ));
