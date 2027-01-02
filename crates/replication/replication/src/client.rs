@@ -1,4 +1,5 @@
 use bevy_app::prelude::*;
+use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::prelude::*;
 use bevy_state::prelude::*;
 
@@ -18,9 +19,9 @@ use crate::prelude::Replicated;
 use crate::receive::{Persistent, ReplicationReceiver};
 use crate::send::Replicate;
 use lightyear_messages::plugin::MessageSystems;
-use tracing::debug;
 #[cfg(any(feature = "prediction", feature = "interpolation"))]
 use tracing::error;
+use tracing::{debug, warn};
 
 /// Adds the replicon client-side backend bridge for lightyear.
 ///
@@ -145,16 +146,36 @@ fn sync_client_state(
 /// Receive packets from transports and populate `ClientMessages` (replication data from server).
 ///
 /// Reads from server_channels (Updates, Mutations) on each transport.
+///
+/// The packets of a connected client without [`ReplicationReceiver`] are dropped, with one warning per connection.
 fn receive_client_packets(
     channel_map: Res<RepliconChannelMap>,
     mut client_messages: ResMut<ClientMessages>,
-    mut transports: Query<&mut Transport, (With<Client>, With<ReplicationReceiver>)>,
+    mut transports: Query<
+        (Entity, &mut Transport, Has<ReplicationReceiver>),
+        (
+            With<Client>,
+            Or<(With<ReplicationReceiver>, With<Connected>)>,
+        ),
+    >,
+    mut disconnected: RemovedComponents<Connected>,
+    mut warned: Local<EntityHashSet>,
 ) {
-    for mut transport in transports.iter_mut() {
+    for entity in disconnected.read() {
+        warned.remove(&entity);
+    }
+    for (entity, mut transport, has_receiver) in transports.iter_mut() {
         for (idx, &(_, channel_id)) in channel_map.server_channels.iter().enumerate() {
             if let Some(receiver) = transport.channel_receive_mut(channel_id) {
                 while let Some((_, message, _)) = receiver.read_message() {
-                    client_messages.insert_received(idx, message);
+                    if has_receiver {
+                        client_messages.insert_received(idx, message);
+                    } else if warned.insert(entity) {
+                        warn!(
+                            ?entity,
+                            "client without `ReplicationReceiver` received replication packets, which are dropped: add this component to the client"
+                        );
+                    }
                 }
             }
         }

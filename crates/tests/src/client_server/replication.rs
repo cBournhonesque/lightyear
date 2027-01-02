@@ -1737,6 +1737,86 @@ fn test_removing_replication_receiver_cleans_up_replication_state() {
     );
 }
 
+/// A client that receives replication packets without a `ReplicationReceiver` logs one warning per
+/// connection.
+#[cfg(feature = "std")]
+#[test]
+fn test_missing_replication_receiver_warns_once_per_connection() {
+    use alloc::sync::Arc;
+    use bevy::ecs::schedule::{Schedules, SingleThreadedExecutor};
+    use bevy_replicon::shared::backend::connected_client::ConnectedClient;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use lightyear_connection::client::Connected;
+    use tracing::{Event, Level, Subscriber};
+    use tracing_subscriber::layer::Context;
+    use tracing_subscriber::{Layer, prelude::*};
+
+    #[derive(Clone, Default)]
+    struct WarningCapture(Arc<AtomicUsize>);
+
+    impl<S: Subscriber> Layer<S> for WarningCapture {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            let metadata = event.metadata();
+            if *metadata.level() == Level::WARN
+                && metadata.target() == "lightyear_replication::client"
+            {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let capture = WarningCapture::default();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
+    tracing::dispatcher::with_default(&dispatch, || {
+        let mut stepper = ClientServerStepper::from_config(StepperConfig::single());
+        for (_, schedule) in stepper
+            .client_app()
+            .world_mut()
+            .resource_mut::<Schedules>()
+            .iter_mut()
+        {
+            schedule.set_executor(SingleThreadedExecutor::new());
+        }
+        // Without `ConnectedClient`, replicon sends nothing to the client, but pings still arrive.
+        let connected_client = stepper.client_of_mut(0).take::<ConnectedClient>().unwrap();
+        stepper.frame_step(10);
+        stepper.client_mut(0).remove::<ReplicationReceiver>();
+        stepper.frame_step(10);
+        assert_eq!(
+            capture.0.load(Ordering::Relaxed),
+            0,
+            "a client that receives no replication packets should not warn"
+        );
+
+        stepper.client_of_mut(0).insert(connected_client);
+        stepper.frame_step(10);
+        assert_eq!(capture.0.load(Ordering::Relaxed), 1);
+
+        stepper.client_mut(0).remove::<Connected>();
+        stepper.frame_step(10);
+        assert_eq!(
+            capture.0.load(Ordering::Relaxed),
+            1,
+            "a client that is not connected should not warn"
+        );
+
+        // The server stops sending, so the next warning comes from the packets kept until now.
+        stepper.client_of_mut(0).remove::<ConnectedClient>();
+        stepper.frame_step(10);
+        stepper.client_mut(0).insert(Connected);
+        stepper.frame_step(10);
+        assert_eq!(capture.0.load(Ordering::Relaxed), 2);
+    });
+}
+
+/// Replication packets that reach a client without a `ReplicationReceiver` are not read as messages.
+#[test]
+fn test_missing_replication_receiver_does_not_misread_packets() {
+    let mut stepper = ClientServerStepper::from_config(StepperConfig::single());
+    stepper.client_mut(0).remove::<ReplicationReceiver>();
+    stepper.frame_step(512);
+}
+
 /// Receiver persistence remains observable while the receiver entity itself is being despawned.
 #[test]
 fn test_despawning_persistent_replication_receiver_preserves_entities() {
