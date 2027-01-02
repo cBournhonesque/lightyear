@@ -43,7 +43,7 @@ fn setup() -> (ClientServerStepper, Entity) {
     (stepper, predicted)
 }
 
-fn insert_confirmed<C: Component + PartialEq + Clone>(
+fn insert_confirmed<C: Component + PartialEq>(
     world: &mut World,
     entity: Entity,
     tick: Tick,
