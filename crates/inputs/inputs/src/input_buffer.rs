@@ -34,6 +34,8 @@ pub struct InputBuffer<S, M> {
     pub start_tick: Option<Tick>,
     /// Fixed ring holding the window `[start_tick, start_tick + len)`, oldest first.
     slots: [Option<S>; INPUT_BUFFER_CAPACITY],
+    /// Slots filled by repeating the previous value because no input was set for their tick.
+    held: [bool; INPUT_BUFFER_CAPACITY],
     /// Ring index of `start_tick`.
     head: usize,
     /// Number of live slots. `end_tick = start_tick + len - 1`.
@@ -84,6 +86,7 @@ impl<T, M> Default for InputBuffer<T, M> {
     fn default() -> Self {
         Self {
             slots: core::array::from_fn(|_| None),
+            held: [false; INPUT_BUFFER_CAPACITY],
             head: 0,
             len: 0,
             start_tick: None,
@@ -110,7 +113,7 @@ impl<T: Clone + PartialEq, M> InputBuffer<T, M> {
     }
 
     /// Append a slot at the back, evicting the oldest tick once the window is full.
-    fn push_back(&mut self, value: Option<T>) {
+    fn push_back(&mut self, value: Option<T>, held: bool) {
         if self.len == INPUT_BUFFER_CAPACITY {
             self.head = (self.head + 1) % INPUT_BUFFER_CAPACITY;
             if let Some(start) = self.start_tick {
@@ -118,9 +121,11 @@ impl<T: Clone + PartialEq, M> InputBuffer<T, M> {
             }
             let tail = (self.head + self.len - 1) % INPUT_BUFFER_CAPACITY;
             self.slots[tail] = value;
+            self.held[tail] = held;
         } else {
             let tail = (self.head + self.len) % INPUT_BUFFER_CAPACITY;
             self.slots[tail] = value;
+            self.held[tail] = held;
             self.len += 1;
         }
     }
@@ -182,7 +187,7 @@ impl<T: Clone + PartialEq, M> InputBuffer<T, M> {
             self.start_tick = Some(tick);
             self.head = 0;
             self.len = 0;
-            self.push_back(value);
+            self.push_back(value, false);
             return;
         };
 
@@ -208,16 +213,48 @@ impl<T: Clone + PartialEq, M> InputBuffer<T, M> {
             let mut t = end_tick + 1;
             while t < tick {
                 trace!("fill ticks");
-                self.push_back(fill.clone());
+                self.push_back(fill.clone(), true);
                 t = t + 1;
             }
             // add a new value to the buffer, which we will override below
-            self.push_back(None);
+            self.push_back(None, false);
         }
 
         // safety: the tick is in the window (`push_back` eviction keeps the newest ticks)
         let index = self.index(tick).unwrap();
         self.slots[index] = value;
+        self.held[index] = false;
+    }
+
+    /// Whether `tick` only repeats the value before it because its input was never set.
+    pub(crate) fn is_held(&self, tick: Tick) -> bool {
+        self.index(tick).is_some_and(|index| self.held[index])
+    }
+
+    /// Replace the repeated value of a held tick with the input which was really sent for it.
+    ///
+    /// The held ticks directly after it repeat the new value. Ticks which are not held never change.
+    /// Returns whether the value at `tick` changed.
+    pub(crate) fn fill_held(&mut self, tick: Tick, value: &T) -> bool {
+        let (Some(index), Some(end_tick)) = (self.index(tick), self.end_tick()) else {
+            return false;
+        };
+        if !self.held[index] {
+            return false;
+        }
+        self.held[index] = false;
+        if self.slots[index].as_ref() == Some(value) {
+            return false;
+        }
+        self.slots[index] = Some(value.clone());
+        for offset in 1..=(end_tick - tick) as usize {
+            let next = (index + offset) % INPUT_BUFFER_CAPACITY;
+            if !self.held[next] {
+                break;
+            }
+            self.slots[next] = Some(value.clone());
+        }
+        true
     }
 
     /// Like [`pop`](Self::pop), but preserves the most recent entry so it
@@ -612,6 +649,32 @@ mod tests {
         input_buffer.set_raw(Tick(5), Some(9));
         assert_eq!(input_buffer.start_tick, Some(Tick(10)));
         assert_eq!(input_buffer.get(Tick(5)), None);
+    }
+
+    #[test]
+    fn test_fill_held_only_changes_repeated_ticks() {
+        let mut input_buffer = InputBuffer::<i32, i32>::default();
+        input_buffer.set(Tick(10), 1);
+        input_buffer.set(Tick(14), 5);
+        // set ticks are kept
+        assert!(!input_buffer.fill_held(Tick(10), &9));
+        assert!(!input_buffer.fill_held(Tick(14), &9));
+        assert!(!input_buffer.fill_held(Tick(15), &9));
+        // tick 13 is still a repeat, so it follows tick 12
+        assert!(input_buffer.fill_held(Tick(12), &3));
+        let values = [10u32, 11, 12, 13, 14].map(|tick| *input_buffer.get(Tick(tick)).unwrap());
+        assert_eq!(values, [1, 1, 3, 3, 5]);
+        // tick 12 is no longer a repeat
+        assert!(!input_buffer.fill_held(Tick(12), &9));
+        // receiving the repeated value settles the tick without changing it
+        assert!(!input_buffer.fill_held(Tick(13), &3));
+        assert!(!input_buffer.is_held(Tick(13)));
+
+        // slots reused by the ring don't keep the flag
+        for tick in 15..100 {
+            input_buffer.set(Tick(tick), 0);
+        }
+        assert!((36..100).all(|tick| !input_buffer.is_held(Tick(tick))));
     }
 
     /// Characterization: `pop_keeping_last` behaves like `pop` below the last tick.

@@ -255,6 +255,40 @@ mod tests {
     }
 
     #[test]
+    fn test_update_buffer_late_message_fills_skipped_ticks() {
+        let update = |buffer: &mut _, states: &[usize], end_tick| {
+            let states = states.iter().copied().map(Compressed::Input).collect();
+            NativeStateSequence { states }.update_buffer(
+                buffer,
+                Tick(end_tick),
+                Duration::default(),
+            )
+        };
+        let values = |buffer: &InputBuffer<_, _>| {
+            [10u32, 11, 12, 13, 14].map(|tick| {
+                let ActionState(value) = buffer.get(Tick(tick)).unwrap();
+                *value
+            })
+        };
+        let mut input_buffer = InputBuffer::default();
+        update(&mut input_buffer, &[0], 10);
+        // the message with ticks 11..=12 is delayed: ticks 11..=13 repeat tick 10
+        update(&mut input_buffer, &[3], 14);
+        assert_eq!(values(&input_buffer), [0, 0, 0, 0, 3]);
+
+        let mismatch = update(&mut input_buffer, &[0, 1], 12);
+        assert_eq!(mismatch, Some(Tick(12)));
+        // tick 13 is still missing, and now repeats tick 12
+        assert_eq!(values(&input_buffer), [0, 0, 1, 1, 3]);
+        assert_eq!(input_buffer.last_remote_tick, Some(Tick(14)));
+
+        // only tick 13 can still change: the other ticks were received
+        let mismatch = update(&mut input_buffer, &[9, 9, 2, 9], 14);
+        assert_eq!(mismatch, Some(Tick(13)));
+        assert_eq!(values(&input_buffer), [0, 0, 1, 2, 3]);
+    }
+
+    #[test]
     fn test_update_buffer_from_sequence_absent() {
         // Logical contents: start 10, [Input(0), Absent, Absent] (runs are
         // stored materialized; `SameAsPrecedent` exists only on the wire).
