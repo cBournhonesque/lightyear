@@ -8,6 +8,7 @@ use core::time::Duration;
 #[cfg(feature = "client")]
 use lightyear_connection::client::Client;
 use lightyear_connection::client::Connected;
+use lightyear_connection::client_of::ClientOf;
 use lightyear_connection::direction::NetworkDirection;
 use lightyear_connection::host::HostClient;
 use lightyear_core::tick::TickDuration;
@@ -31,6 +32,15 @@ pub enum PingSystems {
     Receive,
     /// Flush the messages buffered in the ChannelSenders to the Link
     Send,
+}
+
+#[derive(Resource)]
+pub(crate) struct ServerRate(pub f32);
+
+impl Default for ServerRate {
+    fn default() -> Self {
+        Self(1.0)
+    }
 }
 
 pub struct PingPlugin;
@@ -78,6 +88,7 @@ impl PingPlugin {
     /// [`Pong::frame_time`] corrects waits across application time updates. Receive and send
     /// normally share a frame timestamp, so intra-frame processing is included in measured RTT.
     fn send(
+        rate: Option<Res<ServerRate>>,
         real_time: Res<Time<Real>>,
         tick_duration: Res<TickDuration>,
         mut query: Query<
@@ -86,6 +97,7 @@ impl PingPlugin {
                 &mut PingManager,
                 &mut MessageSender<Ping>,
                 &mut MessageSender<Pong>,
+                Has<ClientOf>,
             ),
             (With<Connected>, Without<HostClient>),
         >,
@@ -95,7 +107,7 @@ impl PingPlugin {
             return;
         };
         adaptive_for_each_mut!(query).for_each(
-            |(entity, mut m, mut ping_sender, mut pong_sender)| {
+            |(entity, mut m, mut ping_sender, mut pong_sender, server_link)| {
                 // send the pings
                 if let Some(ping) = m.maybe_prepare_ping(now) {
                     trace!(
@@ -112,6 +124,9 @@ impl PingPlugin {
                 // prepare the pong messages with the correct send time
                 m.drain_pending_pongs()
                     .for_each(|(mut pong, ping_receive_time)| {
+                        if server_link && let Some(rate) = &rate {
+                            pong.simulation_rate = rate.0;
+                        }
                         pong.frame_time =
                             TickDelta::from_duration(now - ping_receive_time, tick_duration.0)
                                 .into();

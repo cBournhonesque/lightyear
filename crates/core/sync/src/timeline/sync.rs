@@ -103,12 +103,14 @@ pub trait TimelineSync {
             max_error_margin = sync_config.max_error_margin,
             "timeline synchronization sample"
         );
-        self.set_synced(true);
-
-        match adjustment {
+        // Presentation can snap freely on initial sync, but must distinguish
+        // that case from a correction to an already displayed timeline.
+        let delta = match adjustment {
             SyncAdjustment::Resync => Some(self.resync(now, objective)),
             SyncAdjustment::SpeedAdjust(_) | SyncAdjustment::DoNothing => None,
-        }
+        };
+        self.set_synced(true);
+        delta
     }
 
     /// Apply the common speed controller for an error measured in fractional ticks.
@@ -311,6 +313,7 @@ impl<Remote: SyncTargetTimeline> LocalTimelineSyncPlugin<Remote> {
         sync: &LocalTimelineSync,
         local_timeline: &LocalTimeline,
         virtual_time: &mut Time<Virtual>,
+        server_rate: f32,
     ) {
         trace!(
             target: "lightyear_debug::sync",
@@ -319,11 +322,11 @@ impl<Remote: SyncTargetTimeline> LocalTimelineSyncPlugin<Remote> {
             sample_point = "Last",
             timeline = "LocalTimeline",
             tick = local_timeline.tick().0,
-            relative_speed = sync.relative_speed(),
+            relative_speed = sync.relative_speed() * server_rate,
             "local timeline synchronization speed applied to Virtual time"
         );
         // TODO: compose this with a relative speed set by the application.
-        virtual_time.set_relative_speed(sync.relative_speed());
+        virtual_time.set_relative_speed(sync.relative_speed() * server_rate);
     }
 
     /// Reset synchronization controller state when a conventional client session connects.
@@ -378,6 +381,7 @@ impl<Remote: SyncTargetTimeline> LocalTimelineSyncPlugin<Remote> {
         local_timeline: Res<LocalTimeline>,
         sync: Res<LocalTimelineSync>,
         p2p_links: Query<&P2P>,
+        pings: Query<&PingManager>,
         mut virtual_time: ResMut<Time<Virtual>>,
     ) {
         let is_synced = sync.is_synced();
@@ -406,7 +410,13 @@ impl<Remote: SyncTargetTimeline> LocalTimelineSyncPlugin<Remote> {
                     NetworkTopology::Client(_) | NetworkTopology::HostClient { .. }
                 ))
         {
-            Self::apply_relative_speed(&sync, &local_timeline, &mut virtual_time);
+            let server_rate = match metadata.mode {
+                NetworkTopology::Client(entity) if !p2p_timeline => {
+                    pings.get(entity).map_or(1.0, |p| p.simulation_rate)
+                }
+                _ => 1.0,
+            };
+            Self::apply_relative_speed(&sync, &local_timeline, &mut virtual_time, server_rate);
         } else {
             virtual_time.set_relative_speed(1.0);
         }

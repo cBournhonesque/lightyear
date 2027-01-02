@@ -1,5 +1,6 @@
 //! Handles syncing the time between the client and the server
 
+use crate::ping::plugin::PingSystems;
 use crate::plugin::TimelineSyncPlugin;
 use crate::prelude::client::RemoteTimeline;
 use crate::timeline::input::InputTimelineConfig;
@@ -62,6 +63,12 @@ impl Plugin for ClientPlugin {
         // remote timeline
         app.add_observer(RemoteTimeline::handle_connect);
         app.add_observer(remote::update_remote_timeline);
+        app.add_systems(
+            PreUpdate,
+            remote::apply_server_rate
+                .after(PingSystems::Receive)
+                .after(TimelineSystems::Advance),
+        );
         app.add_systems(
             PreUpdate,
             remote::advance_remote_timeline.in_set(TimelineSystems::Advance),
