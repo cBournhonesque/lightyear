@@ -107,6 +107,7 @@ impl UdpEndpoint {
 /// - [`EndpointLinkPlugin`] for child unlink/despawn and receive-conditioner inheritance;
 /// - a [`LinkStart`] observer that binds the endpoint socket and marks the endpoint [`Linked`];
 /// - an [`Unlink`] observer that closes the socket;
+/// - an observer that forgets the address of a child link that goes away;
 /// - a receive system that creates or finds a child link for each remote address and queues the
 ///   datagram in that child [`Link::recv`];
 /// - a send system that drains each UDP child [`Link::send`] to its [`PeerAddr`].
@@ -137,6 +138,30 @@ impl UdpEndpointPlugin {
         if let Ok(mut udp_endpoint) = query.get_mut(trigger.entity) {
             info!("UDP endpoint socket closed");
             udp_endpoint.socket = None;
+        }
+    }
+
+    /// Forgets the address of a link that goes away, unless the address has moved to another
+    /// link since, so the endpoint keeps no entry for an address whose link is gone.
+    fn forget_link(
+        trigger: On<Remove<UdpLinkOfIO>>,
+        links: Query<(&LinkOf, &PeerAddr)>,
+        mut endpoints: Query<&mut UdpEndpoint>,
+    ) {
+        let Ok((link_of, peer_addr)) = links.get(trigger.entity) else {
+            return;
+        };
+        let Ok(mut udp_endpoint) = endpoints.get_mut(link_of.endpoint) else {
+            return;
+        };
+        if let Entry::Occupied(entry) = udp_endpoint.connected_addresses.entry(peer_addr.0)
+            && matches!(
+                entry.get(),
+                LinkOfStatus::Spawning(entity) | LinkOfStatus::Spawned(entity)
+                    if *entity == trigger.entity
+            )
+        {
+            entry.remove();
         }
     }
 
@@ -315,6 +340,7 @@ impl Plugin for UdpEndpointPlugin {
         }
         app.add_observer(Self::link);
         app.add_observer(Self::unlink);
+        app.add_observer(Self::forget_link);
         app.add_systems(PreUpdate, Self::receive.in_set(LinkSystems::Receive));
         app.add_systems(PostUpdate, Self::send.in_set(LinkSystems::Send));
     }
@@ -420,5 +446,87 @@ mod tests {
         assert_eq!(bound_addr.ip(), requested_addr.ip());
         assert_ne!(bound_addr.port(), 0);
         assert!(app.world().get::<Linked>(endpoint).is_some());
+    }
+
+    fn bound_endpoint(app: &mut App) -> (Entity, SocketAddr) {
+        let local_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+        let endpoint = app
+            .world_mut()
+            .spawn((LocalAddr(local_addr), UdpEndpoint::default()))
+            .id();
+        app.world_mut().trigger(LinkStart { entity: endpoint });
+        app.world_mut().flush();
+        let bound_addr = app.world().get::<LocalAddr>(endpoint).unwrap().0;
+        (endpoint, bound_addr)
+    }
+
+    /// Updates `app` until the endpoint has spawned a link for `peer`, and returns it.
+    fn link_for(app: &mut App, peer: SocketAddr) -> Entity {
+        for _ in 0..100 {
+            app.update();
+            let found = app
+                .world_mut()
+                .query::<(Entity, &PeerAddr)>()
+                .iter(app.world())
+                .find(|(_, addr)| addr.0 == peer)
+                .map(|(entity, _)| entity);
+            if let Some(entity) = found {
+                return entity;
+            }
+            std::thread::sleep(core::time::Duration::from_millis(5));
+        }
+        panic!("no link spawned for {peer}");
+    }
+
+    fn tracked_addresses(app: &App, endpoint: Entity) -> Vec<SocketAddr> {
+        app.world()
+            .get::<UdpEndpoint>(endpoint)
+            .unwrap()
+            .connected_addresses
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn a_despawned_link_releases_its_address() {
+        let mut app = App::new();
+        app.add_plugins(UdpEndpointPlugin);
+        let (endpoint, server_addr) = bound_endpoint(&mut app);
+        let peer = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.send_to(b"hello", server_addr).unwrap();
+        let link = link_for(&mut app, peer.local_addr().unwrap());
+
+        app.world_mut().despawn(link);
+
+        assert!(tracked_addresses(&app, endpoint).is_empty());
+    }
+
+    #[test]
+    fn a_despawned_link_keeps_the_entry_its_address_moved_to() {
+        let mut app = App::new();
+        app.add_plugins(UdpEndpointPlugin);
+        let (endpoint, server_addr) = bound_endpoint(&mut app);
+        let peer = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        peer.send_to(b"hello", server_addr).unwrap();
+        let link = link_for(&mut app, peer_addr);
+        let other = app
+            .world_mut()
+            .spawn((LinkOf { endpoint }, UdpLinkOfIO))
+            .id();
+        app.world_mut()
+            .get_mut::<UdpEndpoint>(endpoint)
+            .unwrap()
+            .register_link(peer_addr, other);
+
+        app.world_mut().despawn(link);
+
+        let udp_endpoint = app.world().get::<UdpEndpoint>(endpoint).unwrap();
+        assert_eq!(udp_endpoint.connected_addresses.len(), 1);
+        assert!(matches!(
+            udp_endpoint.connected_addresses.get(&peer_addr),
+            Some(LinkOfStatus::Spawned(entity)) if *entity == other
+        ));
     }
 }
