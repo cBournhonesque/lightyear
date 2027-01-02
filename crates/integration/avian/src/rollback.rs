@@ -20,10 +20,9 @@ use avian2d::{
     dynamics::{
         joints::joint_graph::{JointGraph, JointGraphChange},
         solver::{
-            apply_joint_graph_changes,
+            FlushContactStatusChangeQueue, apply_joint_graph_changes,
             constraint_graph::ConstraintGraph,
             islands::{BodyIslandNode, PhysicsIslands},
-            FlushContactStatusChangeQueue,
         },
     },
     prelude::*,
@@ -41,10 +40,9 @@ use avian3d::{
     dynamics::{
         joints::joint_graph::{JointGraph, JointGraphChange},
         solver::{
-            apply_joint_graph_changes,
+            FlushContactStatusChangeQueue, apply_joint_graph_changes,
             constraint_graph::ConstraintGraph,
             islands::{BodyIslandNode, PhysicsIslands},
-            FlushContactStatusChangeQueue,
         },
     },
     prelude::*,
@@ -590,18 +588,21 @@ mod tests {
     }
 
     fn assert_collider_histories(app: &App, entity: Entity) {
-        assert!(app
-            .world()
-            .get::<PredictionHistory<ColliderTreeProxyKey>>(entity)
-            .is_some());
-        assert!(app
-            .world()
-            .get::<PredictionHistory<ColliderAabb>>(entity)
-            .is_some());
-        assert!(app
-            .world()
-            .get::<PredictionHistory<EnlargedAabb>>(entity)
-            .is_some());
+        assert!(
+            app.world()
+                .get::<PredictionHistory<ColliderTreeProxyKey>>(entity)
+                .is_some()
+        );
+        assert!(
+            app.world()
+                .get::<PredictionHistory<ColliderAabb>>(entity)
+                .is_some()
+        );
+        assert!(
+            app.world()
+                .get::<PredictionHistory<EnlargedAabb>>(entity)
+                .is_some()
+        );
     }
 
     #[test]
@@ -723,11 +724,12 @@ mod tests {
             .write_message(JointGraphChange::Added(joint));
 
         app.world_mut().run_schedule(PhysicsSchedule);
-        assert!(app
-            .world()
-            .resource::<PhysicsIslands>()
-            .joint_node(joint)
-            .is_some());
+        assert!(
+            app.world()
+                .resource::<PhysicsIslands>()
+                .joint_node(joint)
+                .is_some()
+        );
 
         app.world_mut()
             .resource_mut::<JointGraph>()
@@ -796,11 +798,12 @@ mod tests {
             app.world_mut()
                 .run_system_once(record_joint_changes_for_rollback)
                 .unwrap();
-            assert!(app
-                .world()
-                .resource::<RollbackJointGraphChanges>()
-                .0
-                .is_empty());
+            assert!(
+                app.world()
+                    .resource::<RollbackJointGraphChanges>()
+                    .0
+                    .is_empty()
+            );
 
             app.world_mut().run_schedule(PhysicsSchedule);
         }
@@ -960,14 +963,16 @@ mod tests {
         assert_collider_histories(&app, collider);
         #[cfg(feature = "xpbd_joints")]
         {
-            assert!(app
-                .world()
-                .get::<PredictionHistory<RevoluteJointSolverData>>(joint)
-                .is_some());
-            assert!(app
-                .world()
-                .get::<PredictionHistory<PrismaticJointSolverData>>(joint)
-                .is_some());
+            assert!(
+                app.world()
+                    .get::<PredictionHistory<RevoluteJointSolverData>>(joint)
+                    .is_some()
+            );
+            assert!(
+                app.world()
+                    .get::<PredictionHistory<PrismaticJointSolverData>>(joint)
+                    .is_some()
+            );
         }
     }
 
@@ -1270,17 +1275,20 @@ mod tests {
         app.world_mut().flush();
 
         assert_resource_history::<PhysicsIslands>(&app);
-        assert!(app
-            .world()
-            .get::<PredictionHistory<BodyIslandNode>>(body)
-            .is_some());
-        assert!(app
-            .world()
-            .get::<PredictionHistory<Sleeping>>(body)
-            .is_some());
-        assert!(app
-            .world()
-            .get::<PredictionHistory<SleepTimer>>(body)
-            .is_some());
+        assert!(
+            app.world()
+                .get::<PredictionHistory<BodyIslandNode>>(body)
+                .is_some()
+        );
+        assert!(
+            app.world()
+                .get::<PredictionHistory<Sleeping>>(body)
+                .is_some()
+        );
+        assert!(
+            app.world()
+                .get::<PredictionHistory<SleepTimer>>(body)
+                .is_some()
+        );
     }
 }
