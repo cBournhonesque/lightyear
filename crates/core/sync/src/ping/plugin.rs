@@ -151,8 +151,8 @@ impl PingPlugin {
             manager.reset();
             commands
                 .entity(trigger.entity)
-                .insert_if_new(MessageReceiver::<Ping>::default())
-                .insert_if_new(MessageReceiver::<Pong>::default());
+                .try_insert_if_new(MessageReceiver::<Ping>::default())
+                .try_insert_if_new(MessageReceiver::<Pong>::default());
         }
     }
 }

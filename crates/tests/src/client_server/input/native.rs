@@ -763,3 +763,66 @@ fn test_first_rebroadcast_input_for_entity_despawned_in_same_frame() {
             .is_err()
     );
 }
+
+/// Same as [`test_first_rebroadcast_input_for_entity_despawned_in_same_frame`], but on the server:
+/// the first input for an entity is received in the same `PreUpdate` as a system despawns it.
+#[test]
+fn test_first_input_for_entity_despawned_in_same_frame_on_server() {
+    #[derive(Resource)]
+    struct DespawnTarget(Entity);
+
+    let mut stepper = ClientServerStepper::from_config(StepperConfig::single());
+    stepper.server_app.add_systems(
+        PreUpdate,
+        (|target: Res<DespawnTarget>, mut commands: Commands| {
+            commands.entity(target.0).try_despawn();
+        })
+        .run_if(resource_exists::<DespawnTarget>)
+        .after(MessageSystems::Receive)
+        // Apply the despawn in the same sync point as the commands of the system that receives the
+        // inputs, just before them.
+        .before_ignore_deferred(lightyear_inputs::server::InputSystems::ReceiveInputs),
+    );
+
+    let server_entity = stepper
+        .server_app
+        .world_mut()
+        .spawn(Replicate::to_clients(NetworkTarget::All))
+        .id();
+    stepper.frame_step(2);
+    let client_entity = stepper.client_apps[0]
+        .world()
+        .resource::<ServerEntityMap>()
+        .to_client()
+        .get(&server_entity)
+        .copied()
+        .expect("entity was not replicated to client");
+
+    // Send the first input, and despawn the entity when the server receives it.
+    stepper
+        .client_app()
+        .world_mut()
+        .entity_mut(client_entity)
+        .insert(InputMarker::<MyInput>::default());
+    stepper.client_app().update();
+    assert!(
+        stepper
+            .server_app
+            .world()
+            .get::<NativeBuffer<MyInput>>(server_entity)
+            .is_none(),
+        "the server should not have received any input for the entity yet"
+    );
+    stepper
+        .server_app
+        .insert_resource(DespawnTarget(server_entity));
+    stepper.frame_step(2);
+
+    assert!(
+        stepper
+            .server_app
+            .world()
+            .get_entity(server_entity)
+            .is_err()
+    );
+}

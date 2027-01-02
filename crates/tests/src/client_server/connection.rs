@@ -1,7 +1,8 @@
 //! Check various replication scenarios between 2 peers only
 
 use crate::stepper::*;
-use bevy::prelude::{Entity, With};
+use bevy::prelude::*;
+use lightyear_connection::client::Connected;
 use lightyear_connection::client_of::ClientOf;
 
 #[test_log::test]
@@ -19,6 +20,37 @@ fn test_disconnection() {
             .single(stepper.server_app.world())
             .is_err()
     );
+}
+
+/// Test that the server can refuse a client by despawning its link as soon as it is connected.
+#[test_log::test]
+fn test_server_despawns_link_when_client_connects() {
+    #[derive(Resource, Default)]
+    struct Refused(Vec<Entity>);
+
+    let mut stepper = ClientServerStepper::from_config(StepperConfig::single());
+    let accepted = stepper.client_of_entities[0];
+
+    // Observers run in an arbitrary order. Add several, so that some of them run before lightyear's
+    // own `Connected` observers and some run after.
+    stepper.server_app.init_resource::<Refused>();
+    for _ in 0..16 {
+        stepper.server_app.add_observer(
+            |trigger: On<Add<Connected>>, mut refused: ResMut<Refused>, mut commands: Commands| {
+                refused.0.push(trigger.entity);
+                commands.entity(trigger.entity).try_despawn();
+            },
+        );
+    }
+
+    let client_id = stepper.new_client(ClientType::Netcode, None);
+    let refused = stepper.client_of_entities[client_id];
+    stepper.init();
+
+    let server_world = stepper.server_app.world();
+    assert_eq!(server_world.resource::<Refused>().0, [refused; 16]);
+    assert!(server_world.get_entity(refused).is_err());
+    assert!(server_world.get::<Connected>(accepted).is_some());
 }
 
 #[cfg(feature = "std")]

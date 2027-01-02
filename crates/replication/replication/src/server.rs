@@ -90,14 +90,17 @@ fn on_client_connected(
             error!(?entity, min_mtu, "link MTU cannot carry fragment packets");
             continue;
         };
-        commands.entity(entity).insert((
+        // Another observer might have despawned the link, for example to refuse the client.
+        commands.entity(entity).try_insert((
             ConnectedClient { max_size },
             NetworkId::new(remote_id.to_bits()),
         ));
     }
 
     for entity in hosts.iter() {
-        commands.entity(entity).insert(ClientVisibility::default());
+        commands
+            .entity(entity)
+            .try_insert(ClientVisibility::default());
     }
 }
 
