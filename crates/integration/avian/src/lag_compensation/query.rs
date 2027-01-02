@@ -180,8 +180,9 @@ impl LagCompensationSpatialQuery<'_, '_> {
     ) -> Option<LagCompensationRayHit> {
         // 1): check if the ray hits the aabb envelope
         let tick = self.timeline.tick();
+        // nearest hit with a collider from the history
         // we use interior mutability because the predicate must be a `dyn Fn`
-        let exact_hit_data: RefCell<Option<LagCompensationRayHit>> = RefCell::new(None);
+        let nearest_hit: RefCell<Option<LagCompensationRayHit>> = RefCell::new(None);
         self.spatial_query.cast_ray_predicate(
             origin,
             direction,
@@ -192,6 +193,10 @@ impl LagCompensationSpatialQuery<'_, '_> {
             filter,
             &|child| {
                 // 2) there is a hit! Check if we hit the collider from the history
+                //
+                // Always return false: otherwise avian shortens the ray to the distance of the aabb
+                // envelope, which can be nearer than the collider from the history. That would hide
+                // the targets in between.
 
                 // we cannot rely directly on the CollisionLayers to filter contacts with aabb envelopes
                 // because CollisionLayers only encodes OR conditions, not AND
@@ -226,6 +231,13 @@ impl LagCompensationSpatialQuery<'_, '_> {
                     max_distance,
                     solid,
                 ) {
+                    // the envelopes are not visited in the order of the exact hits
+                    if nearest_hit
+                        .borrow()
+                        .is_some_and(|nearest| nearest.hit.distance <= distance)
+                    {
+                        return false;
+                    }
                     if !predicate(parent) {
                         return false;
                     }
@@ -237,7 +249,7 @@ impl LagCompensationSpatialQuery<'_, '_> {
                         ?parent,
                         "LagCompensation RayHit!"
                     );
-                    *exact_hit_data.borrow_mut() = Some(LagCompensationRayHit {
+                    *nearest_hit.borrow_mut() = Some(LagCompensationRayHit {
                         hit: RayHitData {
                             entity: parent,
                             distance,
@@ -248,12 +260,11 @@ impl LagCompensationSpatialQuery<'_, '_> {
                         position: sample.position,
                         rotation: sample.rotation,
                     });
-                    return true;
                 }
                 false
             },
         );
-        exact_hit_data.into_inner()
+        nearest_hit.into_inner()
     }
 }
 
@@ -306,4 +317,149 @@ fn sample_history(
         position: Position(position),
         rotation,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lag_compensation::history::{LagCompensationPlugin, LagCompensationSystems};
+    use crate::plugin::LightyearAvianPlugin;
+    use bevy_app::{App, FixedPostUpdate, PluginGroup};
+    use bevy_time::TimeUpdateStrategy::FixedTimesteps;
+    use core::time::Duration;
+    use lightyear_core::plugin::CorePlugins;
+    use lightyear_core::time::TickDelta;
+
+    const RADIUS: f32 = 0.5;
+
+    /// Result of the ray casts done during the last tick.
+    #[derive(Resource, Default)]
+    struct Hits {
+        /// Both targets can be hit.
+        both: Option<LagCompensationRayHit>,
+        /// Only `near` can be hit.
+        near: Option<LagCompensationRayHit>,
+        /// Only `mover` can be hit.
+        mover: Option<LagCompensationRayHit>,
+    }
+
+    fn server_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            bevy_app::TaskPoolPlugin::default(),
+            bevy_time::TimePlugin,
+            bevy_transform::TransformPlugin,
+            CorePlugins {
+                tick_duration: Duration::from_micros(15_625),
+            },
+            PhysicsPlugins::default()
+                .build()
+                .disable::<PhysicsTransformPlugin>()
+                .disable::<PhysicsInterpolationPlugin>(),
+            LightyearAvianPlugin {
+                register_physics_components: false,
+                ..Default::default()
+            },
+            LagCompensationPlugin,
+        ));
+        app.insert_resource(Gravity::ZERO);
+        app.insert_resource(FixedTimesteps(1));
+        app.init_resource::<Hits>();
+        app.world_mut().spawn(Server);
+        app.finish();
+        app.cleanup();
+        app
+    }
+
+    /// Position on the ray, which starts at the origin and points towards +X.
+    fn on_ray(x: f32) -> Position {
+        Position(RVector::X * Real::from(x))
+    }
+
+    /// Spawn a lag-compensated target that spatial queries can hit, but that never collides.
+    fn spawn_target(app: &mut App, body: RigidBody, x: f32) -> Entity {
+        #[cfg(all(feature = "2d", not(feature = "3d")))]
+        let collider = Collider::circle(RADIUS);
+        #[cfg(all(feature = "3d", not(feature = "2d")))]
+        let collider = Collider::sphere(RADIUS);
+
+        app.world_mut()
+            .spawn((
+                body,
+                collider,
+                CollisionLayers::new(LayerMask::DEFAULT, LayerMask::NONE),
+                on_ray(x),
+                Rotation::default(),
+                LagCompensationHistory::default(),
+            ))
+            .id()
+    }
+
+    /// Cast a ray along +X every tick, one tick in the past.
+    fn cast_ray_every_tick(app: &mut App, near: Entity, mover: Entity) {
+        let cast = move |query: &LagCompensationSpatialQuery, excluded: Option<Entity>| {
+            query.cast_ray_with_sample(
+                InterpolationDelay {
+                    delay: TickDelta::from(1).into(),
+                },
+                RVector::ZERO,
+                Dir::X,
+                100.0,
+                true,
+                &mut SpatialQueryFilter::default().with_excluded_entities(excluded),
+            )
+        };
+        app.add_systems(
+            FixedPostUpdate,
+            (move |query: LagCompensationSpatialQuery, mut hits: ResMut<Hits>| {
+                hits.both = cast(&query, None);
+                hits.near = cast(&query, Some(mover));
+                hits.mover = cast(&query, Some(near));
+            })
+            .in_set(LagCompensationSystems::Collisions)
+            .after(PhysicsSystems::StepSimulation),
+        );
+    }
+
+    /// `mover` goes from in front of `near` to behind it. Its envelope then starts in front of
+    /// `near`, but the collider that the ray is tested against is behind it: `near` must be hit.
+    fn check_nearest_collider_is_hit(near_body: RigidBody, mover_body: RigidBody) {
+        let mut app = server_app();
+        let near = spawn_target(&mut app, near_body, 6.0);
+        let mover = spawn_target(&mut app, mover_body, 4.0);
+        cast_ray_every_tick(&mut app, near, mover);
+        for _ in 0..3 {
+            app.update();
+        }
+        *app.world_mut().get_mut::<Position>(mover).unwrap() = on_ray(8.0);
+        for _ in 0..3 {
+            app.update();
+        }
+
+        let hits = app.world().resource::<Hits>();
+        // Each target can be hit on its own, and the collider of `near` is the nearest one.
+        let near_hit = hits.near.expect("the ray should hit `near`");
+        assert_eq!(near_hit.hit.entity, near);
+        assert!((near_hit.hit.distance - (6.0 - RADIUS)).abs() < 1e-3);
+        let mover_hit = hits.mover.expect("the ray should hit `mover`");
+        assert_eq!(mover_hit.hit.entity, mover);
+        assert!((mover_hit.hit.distance - (8.0 - RADIUS)).abs() < 1e-3);
+
+        assert_eq!(hits.both, Some(near_hit), "the nearest target must be hit");
+    }
+
+    // The body types decide which target is visited first: avian traverses the collider tree of
+    // dynamic bodies before the one of kinematic bodies.
+
+    /// `mover` is visited first: its envelope must not shorten the ray, which would hide `near`.
+    #[test]
+    fn nearer_envelope_does_not_hide_nearer_collider() {
+        check_nearest_collider_is_hit(RigidBody::Kinematic, RigidBody::Dynamic);
+    }
+
+    /// `near` is visited first: the farther hit on `mover` must not replace it.
+    #[test]
+    fn farther_hit_does_not_replace_nearer_hit() {
+        check_nearest_collider_is_hit(RigidBody::Dynamic, RigidBody::Kinematic);
+    }
 }
